@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 namespace WwanDesk.Interop;
 
 internal enum MbnReadyState : uint { Off=0, Initialized=1, SimNotInserted=2, BadSim=3, Failure=4, NotActivated=5, DeviceLocked=6, NoEsimProfile=7 }
-internal enum MbnSmsFormat : uint { None=0, Pdu=1, Text=2 }
+public enum MbnSmsFormat : uint { None=0, Pdu=1, Text=2 }
 internal enum MbnSmsFlag : uint { All=0, Index=1, New=2, Old=3, Sent=4, Draft=5 }
 internal enum MbnMessageStatus : uint { New=0, Old=1, Draft=2, Sent=3 }
 
@@ -72,13 +72,13 @@ internal interface IMbnSmsConfiguration
 // Connection-point callback contract. This interface is deliberately implemented by our own sink class.
 [Guid("DCBBBAB6-2016-4BBB-AAEE-338E368AF6FA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 [ComVisible(true)]
-internal interface IMbnSmsEventSink
+public interface IMbnSmsEventSink
 {
-    [PreserveSig] int OnSmsConfigurationChange(IMbnSms sms);
-    [PreserveSig] int OnSetSmsConfigurationComplete(IMbnSms sms, uint requestId, int status);
-    [PreserveSig] int OnSmsSendComplete(IMbnSms sms, uint requestId, int status);
-    [PreserveSig] int OnSmsReadComplete(IMbnSms sms, MbnSmsFormat format, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_UNKNOWN)] object[] messages, [MarshalAs(UnmanagedType.VariantBool)] bool moreMessages, uint requestId, int status);
-    [PreserveSig] int OnSmsNewClass0Message(IMbnSms sms, MbnSmsFormat format, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_UNKNOWN)] object[] messages);
-    [PreserveSig] int OnSmsDeleteComplete(IMbnSms sms, uint requestId, int status);
-    [PreserveSig] int OnSmsStatusChange(IMbnSms sms);
+    [PreserveSig] int OnSmsConfigurationChange(object sms);
+    [PreserveSig] int OnSetSmsConfigurationComplete(object sms, uint requestId, int status);
+    [PreserveSig] int OnSmsSendComplete(object sms, uint requestId, int status);
+    [PreserveSig] int OnSmsReadComplete(object sms, MbnSmsFormat format, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_UNKNOWN)] object[] messages, [MarshalAs(UnmanagedType.VariantBool)] bool moreMessages, uint requestId, int status);
+    [PreserveSig] int OnSmsNewClass0Message(object sms, MbnSmsFormat format, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_UNKNOWN)] object[] messages);
+    [PreserveSig] int OnSmsDeleteComplete(object sms, uint requestId, int status);
+    [PreserveSig] int OnSmsStatusChange(object sms);
 }
