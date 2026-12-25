@@ -31,7 +31,7 @@ foreach (var part in gsm161.Concat(chinese71))
     Require((bytes[0] & 0x40) != 0, "Multipart SMS must set the UDHI bit.");
 }
 
-var delivered = GsmPduDecoder.DecodeDeliver("000D91683108108300F000002621523100000005C8329BFD06");
+var delivered = GsmPduDecoder.DecodeDeliver("000D91683108108300F000006221523100000005C8329BFD06");
 Require(delivered.Sender == "+8613800138000", "SMS-DELIVER sender address must decode correctly.");
 Require(delivered.Body == "Hello", "GSM-7 packed text must decode correctly.");
 
