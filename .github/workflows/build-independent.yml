@@ -4,7 +4,7 @@ on:
   push:
     branches: [independent-rewrite]
     paths:
-      - 'Independent/**'
+      - 'Independent/BUILD_TRIGGER'
       - '.github/workflows/build-independent.yml'
 
 permissions:
