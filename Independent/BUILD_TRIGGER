@@ -1,1 +1,1 @@
-Final independent WwanDesk CI verification marker — includes SMS transport, PDU codec, UI, local store, multipart deletion and protocol regression tests.
+Rebuild after System.IO import fix.
