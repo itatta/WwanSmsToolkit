@@ -91,6 +91,10 @@ public static class GsmPduDecoder
         offset += addressBytes;
         offset++; // PID
         var dcs = data[offset++];
+        var validityFormat = (first >> 3) & 0x03;
+        if (validityFormat == 0x02) { Ensure(data, offset, 1); offset++; } // relative TP-VP
+        else if (validityFormat is 0x01 or 0x03) { Ensure(data, offset, 7); offset += 7; }
+        Ensure(data, offset, 1);
         var udl = data[offset++];
         var alphabet = (dcs >> 2) & 0x03;
         var isGsm7 = alphabet == 0;
