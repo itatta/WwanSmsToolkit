@@ -74,11 +74,11 @@ internal interface IMbnSmsConfiguration
 [ComVisible(true)]
 public interface IMbnSmsEventSink
 {
-    [PreserveSig] int OnSmsConfigurationChange(object sms);
-    [PreserveSig] int OnSetSmsConfigurationComplete(object sms, uint requestId, int status);
-    [PreserveSig] int OnSmsSendComplete(object sms, uint requestId, int status);
-    [PreserveSig] int OnSmsReadComplete(object sms, MbnSmsFormat format, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_UNKNOWN)] object[] messages, [MarshalAs(UnmanagedType.VariantBool)] bool moreMessages, uint requestId, int status);
-    [PreserveSig] int OnSmsNewClass0Message(object sms, MbnSmsFormat format, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_UNKNOWN)] object[] messages);
-    [PreserveSig] int OnSmsDeleteComplete(object sms, uint requestId, int status);
-    [PreserveSig] int OnSmsStatusChange(object sms);
+    [PreserveSig] int OnSmsConfigurationChange(IntPtr sms);
+    [PreserveSig] int OnSetSmsConfigurationComplete(IntPtr sms, uint requestId, int status);
+    [PreserveSig] int OnSmsSendComplete(IntPtr sms, uint requestId, int status);
+    [PreserveSig] int OnSmsReadComplete(IntPtr sms, MbnSmsFormat format, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_UNKNOWN)] object[] messages, [MarshalAs(UnmanagedType.VariantBool)] bool moreMessages, uint requestId, int status);
+    [PreserveSig] int OnSmsNewClass0Message(IntPtr sms, MbnSmsFormat format, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType=VarEnum.VT_UNKNOWN)] object[] messages);
+    [PreserveSig] int OnSmsDeleteComplete(IntPtr sms, uint requestId, int status);
+    [PreserveSig] int OnSmsStatusChange(IntPtr sms);
 }
