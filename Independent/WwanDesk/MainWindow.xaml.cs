@@ -16,6 +16,7 @@ public partial class MainWindow : Window
     private readonly SmsPartAssembler _assembler = new();
     private List<SmsMessage> _allMessages = new();
     private SmsFolder _currentFolder = SmsFolder.Inbox;
+    private SmsMessage? _selectedMessage;
 
     public MainWindow()
     {
@@ -92,6 +93,7 @@ public partial class MainWindow : Window
     private void ShowFolder(SmsFolder folder)
     {
         _currentFolder = folder;
+        _selectedMessage = null;
         PageTitle.Text = folder switch { SmsFolder.Inbox => "收件箱", SmsFolder.Sent => "已发送", _ => "草稿箱" };
         MessagesList.ItemsSource = new ObservableCollection<SmsMessage>(
             _allMessages.Where(x => x.Folder == folder).OrderByDescending(x => x.Timestamp));
@@ -114,6 +116,7 @@ public partial class MainWindow : Window
     private async void MessagesList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (MessagesList.SelectedItem is not SmsMessage message) return;
+        _selectedMessage = message;
         DetailAddress.Text = message.Address;
         DetailTime.Text = message.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
         DetailBody.Text = message.Body;
@@ -157,6 +160,31 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             MessageBox.Show(ex.Message, "短信发送失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private async void Delete_Click(object sender, RoutedEventArgs e)
+    {
+        var message = _selectedMessage;
+        if (message is null) return;
+        try
+        {
+            if (message.DeviceIndex is uint index)
+            {
+                if (!_transport.IsConnected)
+                {
+                    MessageBox.Show("删除设备中的短信前，请先连接 WWAN。", "WwanDesk", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+                await _transport.DeleteAsync(index);
+            }
+            await _store.DeleteAsync(message.Id);
+            await RefreshFromStoreAsync();
+            StatusLine.Text = "短信已删除。";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "删除短信失败", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
