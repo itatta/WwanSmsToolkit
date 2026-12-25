@@ -1,0 +1,47 @@
+name: Build Windows ARM64 and x64
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-windows.yml'
+      - 'src/**'
+      - '*.sln'
+      - '*.slnx'
+      - '*.props'
+      - '*.targets'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish ${{ matrix.rid }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-arm64, win-x64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore
+        run: dotnet restore src/WwanSmsToolkit/WwanSmsToolkit.csproj -r ${{ matrix.rid }}
+
+      - name: Publish
+        run: dotnet publish src/WwanSmsToolkit/WwanSmsToolkit.csproj -c Release -r ${{ matrix.rid }} --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o artifacts/${{ matrix.rid }}
+
+      - name: Upload publish output
+        uses: actions/upload-artifact@v4
+        with:
+          name: WwanSmsToolkit-${{ matrix.rid }}
+          path: artifacts/${{ matrix.rid }}/
+          if-no-files-found: error
+          retention-days: 14
