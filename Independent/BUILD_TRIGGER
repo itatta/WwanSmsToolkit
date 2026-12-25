@@ -1,1 +1,1 @@
-Build after adding missing System.IO import in diagnostics view.
+Build after correcting SMS-SUBMIT regression test source.
