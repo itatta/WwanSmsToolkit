@@ -14,6 +14,7 @@ public partial class MainWindow : Window
     private readonly MbnSmsTransport _transport = new();
     private readonly SmsLocalStore _store = new();
     private readonly SmsPartAssembler _assembler = new();
+    private readonly DiagnosticLog _log = new();
     private List<SmsMessage> _allMessages = new();
     private SmsFolder _currentFolder = SmsFolder.Inbox;
     private SmsMessage? _selectedMessage;
@@ -21,13 +22,14 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        Loaded += async (_, _) => await RefreshFromStoreAsync();
+        Loaded += async (_, _) => { _log.Info("WwanDesk 启动。"); await RefreshFromStoreAsync(); };
     }
 
     private async void Connect_Click(object sender, RoutedEventArgs e)
     {
         try
         {
+            _log.Info("开始连接 WWAN 短信接口。");
             ConnectionText.Text = "正在连接 WWAN…";
             ConnectionDot.Fill = Brushes.Goldenrod;
             var interfaces = _transport.Connect();
@@ -35,6 +37,7 @@ public partial class MainWindow : Window
             {
                 ConnectionDot.Fill = Brushes.IndianRed;
                 ConnectionText.Text = "未找到可用短信接口";
+                _log.Warn(interfaces.Count == 0 ? "没有枚举到 WWAN 接口。" : $"枚举到 {interfaces.Count} 个 WWAN 接口，但未取得短信接口。");
                 StatusLine.Text = interfaces.Count == 0
                     ? "Windows 未枚举到 WWAN 接口。"
                     : $"已枚举 {interfaces.Count} 个 WWAN 接口，但未取得短信接口。";
@@ -45,6 +48,7 @@ public partial class MainWindow : Window
             ConnectionText.Text = "WWAN 已连接";
             StatusLine.Text = $"接口：{_transport.InterfaceId}。正在读取设备短信…";
 
+            _log.Info($"已连接短信接口：{_transport.InterfaceId}，开始读取短信。");
             var records = await _transport.ReadAllAsync();
             var saved = 0;
             var failed = 0;
@@ -74,6 +78,7 @@ public partial class MainWindow : Window
             }
 
             await RefreshFromStoreAsync();
+            _log.Info($"短信读取结束：设备记录 {records.Count}，保存 {saved}，解码失败 {failed}。");
             StatusLine.Text = $"设备返回 {records.Count} 条记录；新增/更新 {saved} 条收件短信。{(failed > 0 ? $" {failed} 条无法解码。" : string.Empty)}";
         }
         catch (Exception ex)
@@ -81,6 +86,7 @@ public partial class MainWindow : Window
             ConnectionDot.Fill = Brushes.IndianRed;
             ConnectionText.Text = "连接或读取失败";
             StatusLine.Text = ex.Message;
+            _log.Error("WWAN 短信读取失败", ex);
             MessageBox.Show(ex.Message, "WWAN 短信读取失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
@@ -140,6 +146,7 @@ public partial class MainWindow : Window
         if (dialog.ShowDialog() != true) return;
         try
         {
+            _log.Info($"开始发送短信，收件人 {dialog.Recipient}。");
             var parts = GsmPduEncoder.EncodeSubmit(dialog.Recipient, dialog.MessageBody);
             foreach (var part in parts)
                 await _transport.SendPduAsync(part.PduHex, part.TpduLength);
@@ -155,11 +162,13 @@ public partial class MainWindow : Window
             await _store.SaveAsync(sent);
             await RefreshFromStoreAsync();
             ShowFolder(SmsFolder.Sent);
-            StatusLine.Text = $"短信已提交发送，共 {parts.Count} 段。";
+            _log.Info($"短信发送完成：{parts.Count} 段已获 MBN 成功回调。");
+            StatusLine.Text = $"短信已提交发送，共 {parts.Count} 段。"
             MessageBox.Show($"短信已提交发送（{parts.Count} 段）。", "发送完成", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex)
         {
+            _log.Error("短信发送失败", ex);
             MessageBox.Show(ex.Message, "短信发送失败", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -185,20 +194,20 @@ public partial class MainWindow : Window
             }
             await _store.DeleteAsync(message.Id);
             await RefreshFromStoreAsync();
+            _log.Info($"短信已删除：{message.Id}");
             StatusLine.Text = "短信已删除。";
         }
         catch (Exception ex)
         {
+            _log.Error("删除短信失败", ex);
             MessageBox.Show(ex.Message, "删除短信失败", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
     private void Diagnostics_Click(object sender, RoutedEventArgs e)
     {
-        var report = _transport.IsConnected
-            ? $"WWAN 接口：{_transport.InterfaceId}\n短信 COM 接口：已取得\n进程架构：{System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}"
-            : "尚未连接 WWAN 短信接口。";
-        MessageBox.Show(report, "设备诊断", MessageBoxButton.OK, MessageBoxImage.Information);
+        var window = new DiagnosticsWindow(_log) { Owner = this };
+        window.ShowDialog();
     }
 
     protected override void OnClosed(EventArgs e)
