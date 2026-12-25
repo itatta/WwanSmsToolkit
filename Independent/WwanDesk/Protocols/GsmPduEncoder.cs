@@ -21,7 +21,10 @@ public static class GsmPduEncoder
         ArgumentException.ThrowIfNullOrWhiteSpace(text);
         var normalized = NormalizeNumber(recipient);
         var gsm = TryEncodeSeptets(text, out var septets);
-        var chunks = gsm ? SplitSeptets(text, 153, 160) : SplitUnicode(text, 67, 70);
+        var unicodeUnits = text.EnumerateRunes().Sum(r => r.Utf16SequenceLength);
+        var chunks = gsm
+            ? (septets.Count <= 160 ? new List<string> { text } : SplitSeptets(text, 153, 160))
+            : (unicodeUnits <= 70 ? new List<string> { text } : SplitUnicode(text, 67, 70));
         var multipart = chunks.Count > 1;
         var reference = (byte)(Interlocked.Increment(ref _reference) & 0xFF);
         var result = new List<EncodedSmsPart>(chunks.Count);
