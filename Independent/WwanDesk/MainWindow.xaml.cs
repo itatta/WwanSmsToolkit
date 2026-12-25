@@ -65,8 +65,11 @@ public partial class MainWindow : Window
                         MbnMessageStatus.Draft => SmsFolder.Drafts,
                         _ => SmsFolder.Inbox
                     };
+                    var messageId = $"mbn:{_transport.InterfaceId}:{record.Index}";
+                    var previous = _allMessages.FirstOrDefault(x => x.Id == messageId);
                     var readState = record.Status switch
                     {
+                        MbnMessageStatus.New when previous?.State == SmsReadState.Read => SmsReadState.Read,
                         MbnMessageStatus.New => SmsReadState.Unread,
                         MbnMessageStatus.Sent => SmsReadState.Sent,
                         MbnMessageStatus.Draft => SmsReadState.Draft,
@@ -74,7 +77,7 @@ public partial class MainWindow : Window
                     };
                     await _store.SaveAsync(new SmsMessage
                     {
-                        Id = $"mbn:{_transport.InterfaceId}:{record.Index}",
+                        Id = messageId,
                         Folder = folder,
                         Address = decoded.Sender,
                         Body = assembly.Body,
