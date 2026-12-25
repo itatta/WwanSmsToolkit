@@ -1,0 +1,45 @@
+using WwanDesk.Protocols;
+
+static void Require(bool condition, string message)
+{
+    if (!condition) throw new InvalidOperationException(message);
+}
+
+static IReadOnlyList<EncodedSmsPart> Encode(string body) =>
+    GsmPduEncoder.EncodeSubmit("+8613800138000", body);
+
+var gsm160 = Encode(new string('A', 160));
+Require(gsm160.Count == 1, "160 GSM-7 septets must fit in one SMS.");
+Require(gsm160[0].UsesGsm7, "ASCII text should use GSM-7.");
+var gsm161 = Encode(new string('A', 161));
+Require(gsm161.Count == 2 && gsm161[0].PartCount == 2, "161 GSM-7 septets must split into two parts.");
+
+var extension80 = Encode(new string('^', 80));
+Require(extension80.Count == 1, "80 GSM extension characters (160 septets) must fit in one SMS.");
+var extension81 = Encode(new string('^', 81));
+Require(extension81.Count == 2, "81 GSM extension characters (162 septets) must split.");
+
+var chinese70 = Encode(new string('中', 70));
+Require(chinese70.Count == 1 && !chinese70[0].UsesGsm7, "70 UCS-2 code units must fit in one SMS.");
+var chinese71 = Encode(new string('中', 71));
+Require(chinese71.Count == 2, "71 UCS-2 code units must split into two parts.");
+
+foreach (var part in gsm161.Concat(chinese71))
+{
+    var bytes = Convert.FromHexString(part.PduHex);
+    Require(bytes.Length == part.TpduLength, "MBN PDU size must equal TPDU byte length.");
+    Require((bytes[0] & 0x40) != 0, "Multipart SMS must set the UDHI bit.");
+}
+
+var assembler = new SmsPartAssembler();
+var part2 = new DecodedSms("+8613800138000", "乙", DateTimeOffset.UtcNow, 0x08, 0x31, 2, 2);
+var part1 = new DecodedSms("+8613800138000", "甲", DateTimeOffset.UtcNow, 0x08, 0x31, 1, 2);
+Require(assembler.Add(part2) is null, "Incomplete multipart SMS must not be emitted.");
+Require(assembler.Add(part1) == "甲乙", "Multipart SMS must be reassembled in sequence order.");
+
+var rejected = false;
+try { GsmPduEncoder.EncodeSubmit("abc123", "test"); }
+catch (ArgumentException) { rejected = true; }
+Require(rejected, "Invalid recipient characters must be rejected.");
+
+Console.WriteLine("WwanDesk protocol self-tests passed.");
