@@ -13,6 +13,11 @@ public sealed class MbnSmsTransport : IDisposable
     private readonly ConcurrentDictionary<uint, ReadOperation> _reads = new();
     private readonly ConcurrentDictionary<uint, TaskCompletionSource> _sends = new();
     private readonly ConcurrentDictionary<uint, TaskCompletionSource> _deletes = new();
+    // COM callbacks can arrive before the initiating method returns its request ID.
+    private readonly object _requestGate = new();
+    private readonly ConcurrentDictionary<uint, ConcurrentQueue<(object[] Messages, bool More, int Status)>> _earlyReads = new();
+    private readonly ConcurrentDictionary<uint, int> _earlySends = new();
+    private readonly ConcurrentDictionary<uint, int> _earlyDeletes = new();
     private IMbnInterfaceManager? _manager;
     private IMbnSms? _sms;
     private IConnectionPoint? _connectionPoint;
@@ -74,7 +79,12 @@ public sealed class MbnSmsTransport : IDisposable
         var hr = sms.SmsRead(ref filter, MbnSmsFormat.Pdu, out var requestId);
         Marshal.ThrowExceptionForHR(hr);
         var operation = new ReadOperation();
-        if (!_reads.TryAdd(requestId, operation)) throw new InvalidOperationException("Duplicate WWAN request identifier.");
+        lock (_requestGate)
+        {
+            if (!_reads.TryAdd(requestId, operation)) throw new InvalidOperationException("Duplicate WWAN request identifier.");
+            if (_earlyReads.TryRemove(requestId, out var early))
+                while (early.TryDequeue(out var callback)) CompleteReadCore(requestId, operation, callback.Messages, callback.More, callback.Status);
+        }
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeout ?? TimeSpan.FromSeconds(45));
         using var registration = timeoutCts.Token.Register(() => { if (_reads.TryRemove(requestId, out var pending)) pending.Completion.TrySetCanceled(timeoutCts.Token); });
@@ -87,7 +97,11 @@ public sealed class MbnSmsTransport : IDisposable
         var hr = sms.SmsSendPdu(pduWithoutSmsc, tpduLength, out var requestId);
         Marshal.ThrowExceptionForHR(hr);
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_sends.TryAdd(requestId, tcs)) throw new InvalidOperationException("Duplicate WWAN request identifier.");
+        lock (_requestGate)
+        {
+            if (!_sends.TryAdd(requestId, tcs)) throw new InvalidOperationException("Duplicate WWAN request identifier.");
+            if (_earlySends.TryRemove(requestId, out var earlyStatus)) CompletePending(tcs, earlyStatus, "WWAN SMS send failed.");
+        }
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeout ?? TimeSpan.FromSeconds(45));
         using var registration = timeoutCts.Token.Register(() => { if (_sends.TryRemove(requestId, out var pending)) pending.TrySetCanceled(timeoutCts.Token); });
@@ -96,37 +110,65 @@ public sealed class MbnSmsTransport : IDisposable
 
     private int CompleteRead(uint requestId, object[] messages, bool moreMessages, int status)
     {
-        if (!_reads.TryGetValue(requestId, out var operation)) return 0;
+        lock (_requestGate)
+        {
+            if (!_reads.TryGetValue(requestId, out var operation))
+            {
+                var queue = _earlyReads.GetOrAdd(requestId, _ => new ConcurrentQueue<(object[], bool, int)>());
+                queue.Enqueue((messages ?? Array.Empty<object>(), moreMessages, status));
+                return 0;
+            }
+            CompleteReadCore(requestId, operation, messages, moreMessages, status);
+            return 0;
+        }
+    }
+
+    private void CompleteReadCore(uint requestId, ReadOperation operation, object[] messages, bool moreMessages, int status)
+    {
         if (status < 0)
         {
             if (_reads.TryRemove(requestId, out var failed))
                 failed.Completion.TrySetException(Marshal.GetExceptionForHR(status) ?? new COMException("WWAN SMS read failed.", status));
-            return 0;
+            return;
         }
-
         foreach (var value in messages ?? Array.Empty<object>())
         {
             if (value is not IMbnSmsReadPdu message) continue;
             if (message.GetIndex(out var index) < 0 || message.GetStatus(out var state) < 0 || message.GetPduData(out var pdu) < 0) continue;
             lock (operation.Records) operation.Records.Add(new RawSmsRecord(index, state, pdu));
         }
-
-        // Windows may invoke OnSmsReadComplete repeatedly for one request while moreMsgs is TRUE.
         if (!moreMessages && _reads.TryRemove(requestId, out var completed))
         {
             IReadOnlyList<RawSmsRecord> snapshot;
             lock (completed.Records) snapshot = completed.Records.ToArray();
             completed.Completion.TrySetResult(snapshot);
         }
-        return 0;
     }
 
     private int CompleteSend(uint requestId, int status)
     {
-        if (!_sends.TryRemove(requestId, out var pending)) return 0;
-        if (status < 0) pending.TrySetException(Marshal.GetExceptionForHR(status) ?? new COMException("WWAN SMS send failed.", status));
+        lock (_requestGate)
+        {
+            if (!_sends.TryRemove(requestId, out var pending)) { _earlySends[requestId] = status; return 0; }
+            CompletePending(pending, status, "WWAN SMS send failed.");
+            return 0;
+        }
+    }
+
+    private int CompleteDelete(uint requestId, int status)
+    {
+        lock (_requestGate)
+        {
+            if (!_deletes.TryRemove(requestId, out var pending)) { _earlyDeletes[requestId] = status; return 0; }
+            CompletePending(pending, status, "WWAN SMS delete failed.");
+            return 0;
+        }
+    }
+
+    private static void CompletePending(TaskCompletionSource pending, int status, string message)
+    {
+        if (status < 0) pending.TrySetException(Marshal.GetExceptionForHR(status) ?? new COMException(message, status));
         else pending.TrySetResult();
-        return 0;
     }
 
     public async Task DeleteAsync(uint messageIndex, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
@@ -136,19 +178,15 @@ public sealed class MbnSmsTransport : IDisposable
         var hr = sms.SmsDelete(ref filter, out var requestId);
         Marshal.ThrowExceptionForHR(hr);
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_deletes.TryAdd(requestId, tcs)) throw new InvalidOperationException("Duplicate WWAN request identifier.");
+        lock (_requestGate)
+        {
+            if (!_deletes.TryAdd(requestId, tcs)) throw new InvalidOperationException("Duplicate WWAN request identifier.");
+            if (_earlyDeletes.TryRemove(requestId, out var earlyStatus)) CompletePending(tcs, earlyStatus, "WWAN SMS delete failed.");
+        }
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeout ?? TimeSpan.FromSeconds(45));
         using var registration = timeoutCts.Token.Register(() => { if (_deletes.TryRemove(requestId, out var pending)) pending.TrySetCanceled(timeoutCts.Token); });
         await tcs.Task.ConfigureAwait(false);
-    }
-
-    private int CompleteDelete(uint requestId, int status)
-    {
-        if (!_deletes.TryRemove(requestId, out var pending)) return 0;
-        if (status < 0) pending.TrySetException(Marshal.GetExceptionForHR(status) ?? new COMException("WWAN SMS delete failed.", status));
-        else pending.TrySetResult();
-        return 0;
     }
 
     public void Disconnect()
@@ -160,7 +198,7 @@ public sealed class MbnSmsTransport : IDisposable
         foreach (var pending in _reads.Values) pending.Completion.TrySetCanceled();
         foreach (var pending in _sends.Values) pending.TrySetCanceled();
         foreach (var pending in _deletes.Values) pending.TrySetCanceled();
-        _reads.Clear(); _sends.Clear(); _deletes.Clear();
+        _reads.Clear(); _sends.Clear(); _deletes.Clear(); _earlyReads.Clear(); _earlySends.Clear(); _earlyDeletes.Clear();
     }
 
     public void Dispose() => Disconnect();
