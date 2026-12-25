@@ -29,6 +29,19 @@ public sealed class SmsLocalStore
         finally { _gate.Release(); }
     }
 
+    public async Task DeleteAsync(string id, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var items = await ReadUnsafeAsync(cancellationToken);
+            var remaining = items.Where(x => x.Id != id).ToList();
+            if (remaining.Count != items.Count)
+                await WriteUnsafeAsync(remaining, cancellationToken);
+        }
+        finally { _gate.Release(); }
+    }
+
     public async Task MarkReadAsync(string id, CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken);
