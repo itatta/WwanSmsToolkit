@@ -1,0 +1,1 @@
+using System.Windows; namespace WwanDesk; public partial class App : Application { }
