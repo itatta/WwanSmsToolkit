@@ -24,6 +24,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _transport.SmsStatusChanged += OnSmsStatusChanged;
+        _transport.Trace += message => _log.Info(message);
         Loaded += async (_, _) => { _log.Info("WwanDesk 启动。"); await RefreshFromStoreAsync(); };
     }
 
@@ -241,6 +242,7 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _transport.SmsStatusChanged -= OnSmsStatusChanged;
+        _transport.Trace = null;
         _transport.Dispose();
         _syncGate.Dispose();
         base.OnClosed(e);
