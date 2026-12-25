@@ -12,6 +12,7 @@ public sealed class MbnSmsTransport : IDisposable
 {
     private readonly ConcurrentDictionary<uint, TaskCompletionSource<IReadOnlyList<RawSmsRecord>>> _reads = new();
     private readonly ConcurrentDictionary<uint, TaskCompletionSource> _sends = new();
+    private readonly ConcurrentDictionary<uint, TaskCompletionSource> _deletes = new();
     private IMbnInterfaceManager? _manager;
     private IMbnSms? _sms;
     private IConnectionPoint? _connectionPoint;
@@ -111,6 +112,28 @@ public sealed class MbnSmsTransport : IDisposable
         return 0;
     }
 
+    public async Task DeleteAsync(uint messageIndex, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
+    {
+        var sms = _sms ?? throw new InvalidOperationException("No WWAN SMS interface is connected.");
+        var filter = new MbnSmsFilter { Flag = MbnSmsFlag.Index, MessageIndex = messageIndex };
+        var hr = sms.SmsDelete(ref filter, out var requestId);
+        Marshal.ThrowExceptionForHR(hr);
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_deletes.TryAdd(requestId, tcs)) throw new InvalidOperationException("Duplicate WWAN request identifier.");
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout ?? TimeSpan.FromSeconds(45));
+        using var registration = timeoutCts.Token.Register(() => { if (_deletes.TryRemove(requestId, out var pending)) pending.TrySetCanceled(timeoutCts.Token); });
+        await tcs.Task.ConfigureAwait(false);
+    }
+
+    private int CompleteDelete(uint requestId, int status)
+    {
+        if (!_deletes.TryRemove(requestId, out var pending)) return 0;
+        if (status < 0) pending.TrySetException(Marshal.GetExceptionForHR(status) ?? new COMException("WWAN SMS delete failed.", status));
+        else pending.TrySetResult();
+        return 0;
+    }
+
     public void Disconnect()
     {
         try { if (_connectionPoint is not null && _cookie != 0) _connectionPoint.Unadvise(_cookie); } catch { }
@@ -119,7 +142,8 @@ public sealed class MbnSmsTransport : IDisposable
         _manager = null;
         foreach (var pending in _reads.Values) pending.TrySetCanceled();
         foreach (var pending in _sends.Values) pending.TrySetCanceled();
-        _reads.Clear(); _sends.Clear();
+        foreach (var pending in _deletes.Values) pending.TrySetCanceled();
+        _reads.Clear(); _sends.Clear(); _deletes.Clear();
     }
 
     public void Dispose() => Disconnect();
@@ -134,7 +158,7 @@ public sealed class MbnSmsTransport : IDisposable
         public int OnSmsSendComplete(IntPtr sms, uint requestId, int status) => _owner.CompleteSend(requestId, status);
         public int OnSmsReadComplete(IntPtr sms, MbnSmsFormat format, object[] messages, bool moreMessages, uint requestId, int status) => _owner.CompleteRead(requestId, messages, status);
         public int OnSmsNewClass0Message(IntPtr sms, MbnSmsFormat format, object[] messages) => 0;
-        public int OnSmsDeleteComplete(IntPtr sms, uint requestId, int status) => 0;
+        public int OnSmsDeleteComplete(IntPtr sms, uint requestId, int status) => _owner.CompleteDelete(requestId, status);
         public int OnSmsStatusChange(IntPtr sms) => 0;
     }
 }
