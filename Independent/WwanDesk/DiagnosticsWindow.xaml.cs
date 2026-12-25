@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Windows;
 using WwanDesk.Models;
@@ -9,6 +10,7 @@ public partial class DiagnosticsWindow : Window
 {
     private readonly DiagnosticLog _log;
     private readonly MbnDeviceInspector _inspector;
+    private readonly ObservableCollection<string> _entries = new();
     private DeviceSnapshot _snapshot = new();
     public DiagnosticsWindow(DiagnosticLog log)
     {
@@ -16,21 +18,21 @@ public partial class DiagnosticsWindow : Window
         _log = log;
         _inspector = new MbnDeviceInspector(log);
         LogPathText.Text = $"日志文件：{_log.PathName}";
-        LogList.ItemsSource = _log.Snapshot();
+        foreach (var line in _log.Snapshot()) _entries.Add(line);
+        LogList.ItemsSource = _entries;
         _log.EntryAdded += OnEntryAdded;
         Loaded += async (_, _) => await RefreshAsync();
     }
-    private void OnEntryAdded(string line) => Dispatcher.Invoke(() => LogList.Items.Add(line));
+    private void OnEntryAdded(string line) => Dispatcher.Invoke(() => _entries.Add(line));
     private async Task RefreshAsync()
     {
-        RefreshButtonState(false);
         try
         {
             _snapshot = await Task.Run(_inspector.Read);
             Bind(_snapshot);
             _log.Info("设备信息页刷新完成。");
         }
-        finally { RefreshButtonState(true); }
+        catch (Exception ex) { _log.Error("刷新设备信息时发生未处理异常", ex); }
     }
     private void Bind(DeviceSnapshot s)
     {
@@ -45,11 +47,6 @@ public partial class DiagnosticsWindow : Window
         SmsFormatText.Text = s.SmsFormat; SmsCenterText.Text = s.SmsServiceCenter;
         SmsCapacityText.Text = s.SmsCapacity; SmsStatusText.Text = s.SmsStatus;
         NotesText.Text = string.Join(Environment.NewLine, s.Diagnostics);
-    }
-    private void RefreshButtonState(bool enabled)
-    {
-        if (IsLoaded) { }
-        // Keep the page responsive; the COM query itself runs on a worker thread.
     }
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
     private void Copy_Click(object sender, RoutedEventArgs e)
