@@ -29,11 +29,23 @@ public partial class DiagnosticsWindow : Window
     {
         try
         {
-            _snapshot = await Task.Run(_inspector.Read);
+            _snapshot = await ReadOnStaAsync();
             Bind(_snapshot);
             _log.Info("设备信息页刷新完成。");
         }
         catch (Exception ex) { _log.Error("刷新设备信息时发生未处理异常", ex); }
+    }
+    private Task<DeviceSnapshot> ReadOnStaAsync()
+    {
+        var completion = new TaskCompletionSource<DeviceSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try { completion.TrySetResult(_inspector.Read()); }
+            catch (Exception ex) { completion.TrySetException(ex); }
+        }) { IsBackground = true, Name = "WwanDesk MBN diagnostics" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return completion.Task;
     }
     private void Bind(DeviceSnapshot s)
     {
