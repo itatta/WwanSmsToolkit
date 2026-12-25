@@ -1,10 +1,176 @@
+using System.Collections.ObjectModel;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using WwanDesk.Models;
+using WwanDesk.Protocols;
+using WwanDesk.Services;
+using WwanDesk.Interop;
+
 namespace WwanDesk;
+
 public partial class MainWindow : Window
 {
- public MainWindow() => InitializeComponent();
- private void Connect_Click(object sender, RoutedEventArgs e) => MessageBox.Show("设备传输层正在独立实现；当前版本尚未连接调制解调器。","WwanDesk",MessageBoxButton.OK,MessageBoxImage.Information);
- private void Folder_Click(object sender, RoutedEventArgs e) { if(sender is System.Windows.Controls.Button b && b.Content is string s) PageTitle.Text=s; }
- private void Diagnostics_Click(object sender, RoutedEventArgs e) => MessageBox.Show("设备诊断模块将在短信传输层完成后接入。","设备诊断");
- private void Compose_Click(object sender, RoutedEventArgs e) => MessageBox.Show("短信编辑与发送功能正在开发中。","写短信");
+    private readonly MbnSmsTransport _transport = new();
+    private readonly SmsLocalStore _store = new();
+    private readonly SmsPartAssembler _assembler = new();
+    private List<SmsMessage> _allMessages = new();
+    private SmsFolder _currentFolder = SmsFolder.Inbox;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        Loaded += async (_, _) => await RefreshFromStoreAsync();
+    }
+
+    private async void Connect_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            ConnectionText.Text = "正在连接 WWAN…";
+            ConnectionDot.Fill = Brushes.Goldenrod;
+            var interfaces = _transport.Connect();
+            if (!_transport.IsConnected)
+            {
+                ConnectionDot.Fill = Brushes.IndianRed;
+                ConnectionText.Text = "未找到可用短信接口";
+                StatusLine.Text = interfaces.Count == 0
+                    ? "Windows 未枚举到 WWAN 接口。"
+                    : $"已枚举 {interfaces.Count} 个 WWAN 接口，但未取得短信接口。";
+                return;
+            }
+
+            ConnectionDot.Fill = Brushes.SeaGreen;
+            ConnectionText.Text = "WWAN 已连接";
+            StatusLine.Text = $"接口：{_transport.InterfaceId}。正在读取设备短信…";
+
+            var records = await _transport.ReadAllAsync();
+            var saved = 0;
+            var failed = 0;
+            foreach (var record in records)
+            {
+                if (record.Status is not (MbnMessageStatus.New or MbnMessageStatus.Old)) continue;
+                try
+                {
+                    var decoded = GsmPduDecoder.DecodeDeliver(record.Pdu);
+                    var body = _assembler.Add(decoded);
+                    if (body is null) continue;
+                    await _store.SaveAsync(new SmsMessage
+                    {
+                        Id = $"mbn:{_transport.InterfaceId}:{record.Index}",
+                        Folder = SmsFolder.Inbox,
+                        Address = decoded.Sender,
+                        Body = body,
+                        Timestamp = decoded.SentAt ?? DateTimeOffset.Now,
+                        State = record.Status == MbnMessageStatus.New ? SmsReadState.Unread : SmsReadState.Read,
+                        RawPdu = record.Pdu,
+                        DeviceIndex = record.Index
+                    });
+                    saved++;
+                }
+                catch { failed++; }
+            }
+
+            await RefreshFromStoreAsync();
+            StatusLine.Text = $"设备返回 {records.Count} 条记录；新增/更新 {saved} 条收件短信。{(failed > 0 ? $" {failed} 条无法解码。" : string.Empty)}";
+        }
+        catch (Exception ex)
+        {
+            ConnectionDot.Fill = Brushes.IndianRed;
+            ConnectionText.Text = "连接或读取失败";
+            StatusLine.Text = ex.Message;
+            MessageBox.Show(ex.Message, "WWAN 短信读取失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private async Task RefreshFromStoreAsync()
+    {
+        _allMessages = (await _store.GetAllAsync()).ToList();
+        ShowFolder(_currentFolder);
+    }
+
+    private void ShowFolder(SmsFolder folder)
+    {
+        _currentFolder = folder;
+        PageTitle.Text = folder switch { SmsFolder.Inbox => "收件箱", SmsFolder.Sent => "已发送", _ => "草稿箱" };
+        MessagesList.ItemsSource = new ObservableCollection<SmsMessage>(
+            _allMessages.Where(x => x.Folder == folder).OrderByDescending(x => x.Timestamp));
+        DetailAddress.Text = "选择一条短信以查看内容。";
+        DetailTime.Text = string.Empty;
+        DetailBody.Text = string.Empty;
+    }
+
+    private void Folder_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button button) return;
+        ShowFolder(button.Content?.ToString() switch
+        {
+            "已发送" => SmsFolder.Sent,
+            "草稿箱" => SmsFolder.Drafts,
+            _ => SmsFolder.Inbox
+        });
+    }
+
+    private async void MessagesList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (MessagesList.SelectedItem is not SmsMessage message) return;
+        DetailAddress.Text = message.Address;
+        DetailTime.Text = message.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+        DetailBody.Text = message.Body;
+        if (message.State == SmsReadState.Unread)
+        {
+            await _store.MarkReadAsync(message.Id);
+            var index = _allMessages.FindIndex(x => x.Id == message.Id);
+            if (index >= 0) _allMessages[index] = message with { State = SmsReadState.Read };
+        }
+    }
+
+    private async void Compose_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_transport.IsConnected)
+        {
+            MessageBox.Show("请先连接 WWAN 设备。", "WwanDesk", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var dialog = new ComposeWindow { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        try
+        {
+            var parts = GsmPduEncoder.EncodeSubmit(dialog.Recipient, dialog.MessageBody);
+            foreach (var part in parts)
+                await _transport.SendPduAsync(part.PduHex, part.TpduLength);
+            var sent = new SmsMessage
+            {
+                Id = $"sent:{Guid.NewGuid():N}",
+                Folder = SmsFolder.Sent,
+                Address = dialog.Recipient,
+                Body = dialog.MessageBody,
+                Timestamp = DateTimeOffset.Now,
+                State = SmsReadState.Sent
+            };
+            await _store.SaveAsync(sent);
+            await RefreshFromStoreAsync();
+            ShowFolder(SmsFolder.Sent);
+            StatusLine.Text = $"短信已提交发送，共 {parts.Count} 段。";
+            MessageBox.Show($"短信已提交发送（{parts.Count} 段）。", "发送完成", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "短信发送失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void Diagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        var report = _transport.IsConnected
+            ? $"WWAN 接口：{_transport.InterfaceId}\n短信 COM 接口：已取得\n进程架构：{System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}"
+            : "尚未连接 WWAN 短信接口。";
+        MessageBox.Show(report, "设备诊断", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _transport.Dispose();
+        base.OnClosed(e);
+    }
 }
