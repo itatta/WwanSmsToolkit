@@ -27,7 +27,9 @@ public sealed class MbnSmsTransport : IDisposable
     public bool IsConnected => _sms is not null;
     public string? InterfaceId { get; private set; }
     public event Action? SmsStatusChanged;
-    private int RaiseSmsStatusChanged() { try { SmsStatusChanged?.Invoke(); } catch { } return 0; }
+    public event Action<string>? Trace;
+    private void WriteTrace(string message) { try { Trace?.Invoke(message); } catch { } }
+    private int RaiseSmsStatusChanged() { WriteTrace("MBN 收到短信状态变更事件。"); try { SmsStatusChanged?.Invoke(); } catch { } return 0; }
 
     public IReadOnlyList<string> Connect()
     {
@@ -79,6 +81,7 @@ public sealed class MbnSmsTransport : IDisposable
         var sms = _sms ?? throw new InvalidOperationException("No WWAN SMS interface is connected.");
         var filter = new MbnSmsFilter { Flag = MbnSmsFlag.All, MessageIndex = 0 };
         var hr = sms.SmsRead(ref filter, MbnSmsFormat.Pdu, out var requestId);
+        WriteTrace($"SmsRead 已提交：HRESULT=0x{hr:X8}，RequestId={requestId}，Filter={filter.Flag}，Format=PDU。");
         Marshal.ThrowExceptionForHR(hr);
         var operation = new ReadOperation();
         lock (_requestGate)
@@ -96,7 +99,12 @@ public sealed class MbnSmsTransport : IDisposable
     public async Task SendPduAsync(string pduWithoutSmsc, byte tpduLength, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
     {
         var sms = _sms ?? throw new InvalidOperationException("No WWAN SMS interface is connected.");
-        var hr = sms.SmsSendPdu(pduWithoutSmsc, tpduLength, out var requestId);
+        // The original, device-validated WwanSmsToolkit sends an SMSC-length octet (00)
+        // before the TPDU. MBN's size parameter remains TPDU length, excluding SMSC.
+        var pduForMbn = "00" + pduWithoutSmsc;
+        WriteTrace($"SmsSendPdu 提交：PDU={pduForMbn}，TPDU长度={tpduLength}。");
+        var hr = sms.SmsSendPdu(pduForMbn, tpduLength, out var requestId);
+        WriteTrace($"SmsSendPdu 返回：HRESULT=0x{hr:X8}，RequestId={requestId}。");
         Marshal.ThrowExceptionForHR(hr);
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_requestGate)
@@ -114,6 +122,7 @@ public sealed class MbnSmsTransport : IDisposable
     {
         lock (_requestGate)
         {
+            WriteTrace($"OnSmsReadComplete：RequestId={requestId}，Status=0x{status:X8}，Messages={messages?.Length ?? 0}，More={moreMessages}。");
             if (!_reads.TryGetValue(requestId, out var operation))
             {
                 var queue = _earlyReads.GetOrAdd(requestId, _ => new ConcurrentQueue<(object[], bool, int)>());
@@ -135,8 +144,16 @@ public sealed class MbnSmsTransport : IDisposable
         }
         foreach (var value in messages ?? Array.Empty<object>())
         {
-            if (value is not IMbnSmsReadPdu message) continue;
-            if (message.GetIndex(out var index) < 0 || message.GetStatus(out var state) < 0 || message.GetPduData(out var pdu) < 0) continue;
+            if (value is not IMbnSmsReadPdu message) { WriteTrace($"SmsRead 回调对象类型不匹配：{value?.GetType().FullName ?? "null"}"); continue; }
+            var indexHr = message.GetIndex(out var index);
+            var stateHr = message.GetStatus(out var state);
+            var pduHr = message.GetPduData(out var pdu);
+            if (indexHr < 0 || stateHr < 0 || pduHr < 0)
+            {
+                WriteTrace($"短信记录读取失败：Index=0x{indexHr:X8}，Status=0x{stateHr:X8}，PDU=0x{pduHr:X8}。");
+                continue;
+            }
+            WriteTrace($"读取到设备短信：Index={index}，Status={state}，PDU字节数={(pdu?.Length ?? 0) / 2}。");
             lock (operation.Records) operation.Records.Add(new RawSmsRecord(index, state, pdu));
         }
         if (!moreMessages && _reads.TryRemove(requestId, out var completed))
@@ -151,6 +168,7 @@ public sealed class MbnSmsTransport : IDisposable
     {
         lock (_requestGate)
         {
+            WriteTrace($"OnSmsSendComplete：RequestId={requestId}，Status=0x{status:X8}。");
             if (!_sends.TryRemove(requestId, out var pending)) { _earlySends[requestId] = status; return 0; }
             CompletePending(pending, status, "WWAN SMS send failed.");
             return 0;
