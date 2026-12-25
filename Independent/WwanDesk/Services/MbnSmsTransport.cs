@@ -102,7 +102,7 @@ public sealed class MbnSmsTransport : IDisposable
         // The original, device-validated WwanSmsToolkit sends an SMSC-length octet (00)
         // before the TPDU. MBN's size parameter remains TPDU length, excluding SMSC.
         var pduForMbn = "00" + pduWithoutSmsc;
-        WriteTrace($"SmsSendPdu 提交：PDU={pduForMbn}，TPDU长度={tpduLength}。");
+        WriteTrace($"SmsSendPdu 提交：已附加空 SMSC 长度字段，PDU字符数={pduForMbn.Length}，TPDU长度={tpduLength}。");
         var hr = sms.SmsSendPdu(pduForMbn, tpduLength, out var requestId);
         WriteTrace($"SmsSendPdu 返回：HRESULT=0x{hr:X8}，RequestId={requestId}。");
         Marshal.ThrowExceptionForHR(hr);
