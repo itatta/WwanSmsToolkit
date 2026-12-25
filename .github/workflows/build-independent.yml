@@ -24,6 +24,8 @@ jobs:
           dotnet-version: 10.0.x
       - name: Restore
         run: dotnet restore Independent/WwanDesk/WwanDesk.csproj -r ${{ matrix.rid }}
+      - name: Protocol regression tests
+        run: dotnet run --project Independent/WwanDesk.Tests/WwanDesk.Tests.csproj -c Release
       - name: Publish
         run: dotnet publish Independent/WwanDesk/WwanDesk.csproj -c Release -r ${{ matrix.rid }} --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o artifacts/WwanDesk/${{ matrix.rid }}
       - uses: actions/upload-artifact@v4
