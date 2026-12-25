@@ -242,7 +242,6 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _transport.SmsStatusChanged -= OnSmsStatusChanged;
-        _transport.Trace = null;
         _transport.Dispose();
         _syncGate.Dispose();
         base.OnClosed(e);
