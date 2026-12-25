@@ -122,14 +122,18 @@ public sealed class MbnDeviceInspector
 
         if (mbn is IMbnSms sms)
         {
-            if (sms.GetSmsConfiguration(out var config) >= 0 && config is not null)
+            var configHr = sms.GetSmsConfiguration(out var config);
+            if (configHr >= 0 && config is not null)
             {
                 if (config.GetSmsFormat(out var format) >= 0) snapshot = snapshot with { SmsFormat = format.ToString() };
                 if (config.GetServiceCenterAddress(out var sca) >= 0) snapshot = snapshot with { SmsServiceCenter = EmptyAsDash(sca) };
                 if (config.GetMaxMessageIndex(out var max) >= 0) snapshot = snapshot with { SmsCapacity = $"索引上限 {max}" };
             }
-            if (sms.GetSmsStatus(out var smsStatus) >= 0)
+            else details.Add($"GetSmsConfiguration 失败：HRESULT=0x{configHr:X8}");
+            var smsStatusHr = sms.GetSmsStatus(out var smsStatus);
+            if (smsStatusHr >= 0)
                 snapshot = snapshot with { SmsStatus = $"标志 {smsStatus.Flag}，索引 {smsStatus.MessageIndex}" };
+            else details.Add($"GetSmsStatus 失败：HRESULT=0x{smsStatusHr:X8}");
         }
         else details.Add("当前接口未暴露 IMbnSms。");
 
