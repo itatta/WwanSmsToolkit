@@ -19,7 +19,8 @@ public sealed class SmsPartAssembler
         if (part.PartCount <= 1 || part.ConcatenationReference is null)
             return new SmsAssembly(part.Body, deviceIndex.HasValue ? new[] { deviceIndex.Value } : Array.Empty<uint>());
         if (part.PartNumber < 1 || part.PartNumber > part.PartCount) return null;
-        var key = $"{part.Sender}|{part.ConcatenationReference.Value:X2}|{part.PartCount}";
+        var timestampKey = part.SentAt?.ToUnixTimeSeconds() ?? 0;
+        var key = $"{part.Sender}|{timestampKey}|{part.ConcatenationReference.Value:X2}|{part.PartCount}";
         if (!_pending.TryGetValue(key, out var bucket))
             _pending[key] = bucket = new Bucket(DateTimeOffset.UtcNow, part.PartCount);
         bucket.Parts[part.PartNumber] = new Part(part.Body, deviceIndex);
