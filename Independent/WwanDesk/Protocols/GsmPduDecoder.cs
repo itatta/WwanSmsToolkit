@@ -18,7 +18,8 @@ public static class GsmPduDecoder
         if (offset + 2 > data.Length) throw new FormatException("SMSC field exceeds PDU length.");
 
         var first = data[offset++];
-        if ((first & 0x03) != 0) throw new NotSupportedException("Only SMS-DELIVER messages are supported by this decoder.");
+        if ((first & 0x03) == 0x01) return DecodeSubmit(data, offset, first);
+        if ((first & 0x03) != 0) throw new NotSupportedException("Unsupported SMS TPDU message type.");
         var hasUdh = (first & 0x40) != 0;
         var addressDigits = data[offset++];
         var toa = data[offset++];
@@ -73,6 +74,56 @@ public static class GsmPduDecoder
         }
 
         return new DecodedSms(sender, body, timestamp, dcs, concatRef, partNumber, partCount);
+    }
+
+
+    /// <summary>Decodes SMS-SUBMIT records, commonly used by the device's sent-message store.</summary>
+    private static DecodedSms DecodeSubmit(byte[] data, int offset, byte first)
+    {
+        var hasUdh = (first & 0x40) != 0;
+        Ensure(data, offset, 3);
+        offset++; // TP-MR
+        var addressDigits = data[offset++];
+        var toa = data[offset++];
+        var addressBytes = (addressDigits + 1) / 2;
+        Ensure(data, offset, addressBytes + 3);
+        var recipient = DecodeAddress(data.AsSpan(offset, addressBytes), addressDigits, toa);
+        offset += addressBytes;
+        offset++; // PID
+        var dcs = data[offset++];
+        var udl = data[offset++];
+        var alphabet = (dcs >> 2) & 0x03;
+        var isGsm7 = alphabet == 0;
+        var isUcs2 = alphabet == 2;
+        if (!isGsm7 && !isUcs2 && alphabet != 1)
+            throw new NotSupportedException($"Unsupported SMS-SUBMIT data coding scheme 0x{dcs:X2}.");
+        var udhBytes = 0;
+        byte? concatRef = null;
+        byte partNumber = 1, partCount = 1;
+        if (hasUdh)
+        {
+            Ensure(data, offset, 1);
+            udhBytes = data[offset] + 1;
+            Ensure(data, offset, udhBytes);
+            ParseUserDataHeader(data.AsSpan(offset, udhBytes), out concatRef, out partNumber, out partCount);
+        }
+        string body;
+        if (isGsm7)
+        {
+            var headerSeptets = hasUdh ? (udhBytes * 8 + 6) / 7 : 0;
+            var totalBytes = (udl * 7 + 7) / 8;
+            Ensure(data, offset, totalBytes);
+            body = DecodeGsm7(data.AsSpan(offset, totalBytes), headerSeptets * 7, Math.Max(0, udl - headerSeptets));
+        }
+        else
+        {
+            Ensure(data, offset, udl);
+            var start = hasUdh ? udhBytes : 0;
+            if ((udl - start) % 2 != 0) throw new FormatException("UCS-2 SMS-SUBMIT user data has an odd byte count.");
+            body = isUcs2 ? Encoding.BigEndianUnicode.GetString(data, offset + start, udl - start)
+                          : Encoding.Latin1.GetString(data, offset + start, udl - start);
+        }
+        return new DecodedSms(recipient, body, null, dcs, concatRef, partNumber, partCount);
     }
 
     private static string DecodeAddress(ReadOnlySpan<byte> bytes, int digitCount, byte toa)
