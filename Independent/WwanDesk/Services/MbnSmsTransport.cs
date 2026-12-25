@@ -26,6 +26,8 @@ public sealed class MbnSmsTransport : IDisposable
 
     public bool IsConnected => _sms is not null;
     public string? InterfaceId { get; private set; }
+    public event Action? SmsStatusChanged;
+    private int RaiseSmsStatusChanged() { try { SmsStatusChanged?.Invoke(); } catch { } return 0; }
 
     public IReadOnlyList<string> Connect()
     {
@@ -220,6 +222,6 @@ public sealed class MbnSmsTransport : IDisposable
         public int OnSmsReadComplete(IntPtr sms, MbnSmsFormat format, object[] messages, bool moreMessages, uint requestId, int status) => _owner.CompleteRead(requestId, messages, moreMessages, status);
         public int OnSmsNewClass0Message(IntPtr sms, MbnSmsFormat format, object[] messages) => 0;
         public int OnSmsDeleteComplete(IntPtr sms, uint requestId, int status) => _owner.CompleteDelete(requestId, status);
-        public int OnSmsStatusChange(IntPtr sms) => 0;
+        public int OnSmsStatusChange(IntPtr sms) => _owner.RaiseSmsStatusChanged();
     }
 }
