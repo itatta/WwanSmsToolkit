@@ -15,6 +15,7 @@ public partial class MainWindow : Window
     private readonly SmsLocalStore _store = new();
     private readonly SmsPartAssembler _assembler = new();
     private readonly DiagnosticLog _log = new();
+    private readonly SemaphoreSlim _syncGate = new(1, 1);
     private List<SmsMessage> _allMessages = new();
     private SmsFolder _currentFolder = SmsFolder.Inbox;
     private SmsMessage? _selectedMessage;
@@ -22,6 +23,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        _transport.SmsStatusChanged += OnSmsStatusChanged;
         Loaded += async (_, _) => { _log.Info("WwanDesk 启动。"); await RefreshFromStoreAsync(); };
     }
 
@@ -47,8 +49,31 @@ public partial class MainWindow : Window
             ConnectionDot.Fill = Brushes.SeaGreen;
             ConnectionText.Text = "WWAN 已连接";
             StatusLine.Text = $"接口：{_transport.InterfaceId}。正在读取设备短信…";
+            _log.Info($"已连接短信接口：{_transport.InterfaceId}。");
+            await SyncMessagesAsync();
+        }
+        catch (Exception ex)
+        {
+            ConnectionDot.Fill = Brushes.IndianRed;
+            ConnectionText.Text = "连接或读取失败";
+            StatusLine.Text = ex.Message;
+            _log.Error("WWAN 连接失败", ex);
+            MessageBox.Show(ex.Message, "WWAN 短信读取失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
 
-            _log.Info($"已连接短信接口：{_transport.InterfaceId}，开始读取短信。");
+    private void OnSmsStatusChanged()
+    {
+        if (!Dispatcher.HasShutdownStarted)
+            _ = Dispatcher.BeginInvoke(new Action(async () => await SyncMessagesAsync()));
+    }
+
+    private async Task SyncMessagesAsync()
+    {
+        if (!_transport.IsConnected || !await _syncGate.WaitAsync(0)) return;
+        try
+        {
+            _log.Info($"读取 WWAN 短信存储：{_transport.InterfaceId}");
             var records = await _transport.ReadAllAsync();
             var saved = 0;
             var failed = 0;
@@ -77,33 +102,25 @@ public partial class MainWindow : Window
                     };
                     await _store.SaveAsync(new SmsMessage
                     {
-                        Id = messageId,
-                        Folder = folder,
-                        Address = decoded.Sender,
-                        Body = assembly.Body,
-                        Timestamp = decoded.SentAt ?? DateTimeOffset.Now,
-                        State = readState,
-                        RawPdu = record.Pdu,
-                        DeviceIndex = record.Index,
+                        Id = messageId, Folder = folder, Address = decoded.Sender,
+                        Body = assembly.Body, Timestamp = decoded.SentAt ?? DateTimeOffset.Now,
+                        State = readState, RawPdu = record.Pdu, DeviceIndex = record.Index,
                         DeviceIndexes = assembly.DeviceIndexes.ToList()
                     });
                     saved++;
                 }
                 catch (Exception ex) { failed++; _log.Warn($"短信索引 {record.Index} 解码失败：{ex.Message}"); }
             }
-
             await RefreshFromStoreAsync();
-            _log.Info($"短信读取结束：设备记录 {records.Count}，保存 {saved}，解码失败 {failed}。");
-            StatusLine.Text = $"设备返回 {records.Count} 条记录；新增/更新 {saved} 条收件短信。{(failed > 0 ? $" {failed} 条无法解码。" : string.Empty)}";
+            _log.Info($"短信同步完成：设备记录 {records.Count}，保存/更新 {saved}，解码失败 {failed}。");
+            StatusLine.Text = $"设备返回 {records.Count} 条记录；保存/更新 {saved} 条。{(failed > 0 ? $" {failed} 条解码失败。" : string.Empty)}";
         }
         catch (Exception ex)
         {
-            ConnectionDot.Fill = Brushes.IndianRed;
-            ConnectionText.Text = "连接或读取失败";
-            StatusLine.Text = ex.Message;
-            _log.Error("WWAN 短信读取失败", ex);
-            MessageBox.Show(ex.Message, "WWAN 短信读取失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            _log.Error("WWAN 短信同步失败", ex);
+            StatusLine.Text = $"短信同步失败：{ex.Message}";
         }
+        finally { _syncGate.Release(); }
     }
 
     private async Task RefreshFromStoreAsync()
@@ -167,18 +184,15 @@ public partial class MainWindow : Window
                 await _transport.SendPduAsync(part.PduHex, part.TpduLength);
             var sent = new SmsMessage
             {
-                Id = $"sent:{Guid.NewGuid():N}",
-                Folder = SmsFolder.Sent,
-                Address = dialog.Recipient,
-                Body = dialog.MessageBody,
-                Timestamp = DateTimeOffset.Now,
-                State = SmsReadState.Sent
+                Id = $"sent:{Guid.NewGuid():N}", Folder = SmsFolder.Sent,
+                Address = dialog.Recipient, Body = dialog.MessageBody,
+                Timestamp = DateTimeOffset.Now, State = SmsReadState.Sent
             };
             await _store.SaveAsync(sent);
             await RefreshFromStoreAsync();
             ShowFolder(SmsFolder.Sent);
             _log.Info($"短信发送完成：{parts.Count} 段已获 MBN 成功回调。");
-            StatusLine.Text = $"短信已提交发送，共 {parts.Count} 段。"
+            StatusLine.Text = $"短信已提交发送，共 {parts.Count} 段。";
             MessageBox.Show($"短信已提交发送（{parts.Count} 段）。", "发送完成", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex)
@@ -204,8 +218,7 @@ public partial class MainWindow : Window
                     MessageBox.Show("删除设备中的短信前，请先连接 WWAN。", "WwanDesk", MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
-                foreach (var index in deviceIndexes)
-                    await _transport.DeleteAsync(index);
+                foreach (var index in deviceIndexes) await _transport.DeleteAsync(index);
             }
             await _store.DeleteAsync(message.Id);
             await RefreshFromStoreAsync();
@@ -227,7 +240,9 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _transport.SmsStatusChanged -= OnSmsStatusChanged;
         _transport.Dispose();
+        _syncGate.Dispose();
         base.OnClosed(e);
     }
 }
