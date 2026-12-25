@@ -36,8 +36,9 @@ Require(delivered.Sender == "+8613800138000", "SMS-DELIVER sender address must d
 Require(delivered.Body == "Hello", "GSM-7 packed text must decode correctly.");
 
 var assembler = new SmsPartAssembler();
-var part2 = new DecodedSms("+8613800138000", "乙", DateTimeOffset.UtcNow, 0x08, 0x31, 2, 2);
-var part1 = new DecodedSms("+8613800138000", "甲", DateTimeOffset.UtcNow, 0x08, 0x31, 1, 2);
+var partTime = DateTimeOffset.UtcNow;
+var part2 = new DecodedSms("+8613800138000", "乙", partTime, 0x08, 0x31, 2, 2);
+var part1 = new DecodedSms("+8613800138000", "甲", partTime, 0x08, 0x31, 1, 2);
 Require(assembler.Add(part2) is null, "Incomplete multipart SMS must not be emitted.");
 Require(assembler.Add(part1) == "甲乙", "Multipart SMS must be reassembled in sequence order.");
 
