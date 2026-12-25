@@ -1,1 +1,1 @@
-Rebuild after matching known-good SMSC-prefixed PDU submission and adding MBN callback HRESULT diagnostics.
+Rebuild after fixing event cleanup and retaining validated SMSC-prefix send format.
