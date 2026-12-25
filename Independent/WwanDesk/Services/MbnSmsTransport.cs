@@ -125,16 +125,16 @@ public sealed class MbnSmsTransport : IDisposable
     public void Dispose() => Disconnect();
 
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
-    private sealed class SmsEventSink : IMbnSmsEventSink
+    public sealed class SmsEventSink : IMbnSmsEventSink
     {
         private readonly MbnSmsTransport _owner;
         public SmsEventSink(MbnSmsTransport owner) => _owner = owner;
-        public int OnSmsConfigurationChange(IMbnSms sms) => 0;
-        public int OnSetSmsConfigurationComplete(IMbnSms sms, uint requestId, int status) => 0;
-        public int OnSmsSendComplete(IMbnSms sms, uint requestId, int status) => _owner.CompleteSend(requestId, status);
-        public int OnSmsReadComplete(IMbnSms sms, MbnSmsFormat format, object[] messages, bool moreMessages, uint requestId, int status) => _owner.CompleteRead(requestId, messages, status);
-        public int OnSmsNewClass0Message(IMbnSms sms, MbnSmsFormat format, object[] messages) => 0;
-        public int OnSmsDeleteComplete(IMbnSms sms, uint requestId, int status) => 0;
-        public int OnSmsStatusChange(IMbnSms sms) => 0;
+        public int OnSmsConfigurationChange(object sms) => 0;
+        public int OnSetSmsConfigurationComplete(object sms, uint requestId, int status) => 0;
+        public int OnSmsSendComplete(object sms, uint requestId, int status) => _owner.CompleteSend(requestId, status);
+        public int OnSmsReadComplete(object sms, MbnSmsFormat format, object[] messages, bool moreMessages, uint requestId, int status) => _owner.CompleteRead(requestId, messages, status);
+        public int OnSmsNewClass0Message(object sms, MbnSmsFormat format, object[] messages) => 0;
+        public int OnSmsDeleteComplete(object sms, uint requestId, int status) => 0;
+        public int OnSmsStatusChange(object sms) => 0;
     }
 }
