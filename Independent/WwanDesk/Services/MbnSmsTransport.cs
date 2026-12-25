@@ -55,11 +55,16 @@ public sealed class MbnSmsTransport : IDisposable
 
     private void Subscribe(object managerObject)
     {
-        if (managerObject is not IConnectionPointContainer container) return;
+        if (managerObject is not IConnectionPointContainer container)
+            throw new InvalidOperationException("Windows WWAN manager does not expose SMS event notifications.");
         var iid = typeof(IMbnSmsEventSink).GUID;
         container.FindConnectionPoint(ref iid, out _connectionPoint);
+        if (_connectionPoint is null)
+            throw new InvalidOperationException("Windows WWAN SMS event connection point is unavailable.");
         _sink = new SmsEventSink(this);
-        _connectionPoint?.Advise(_sink, out _cookie);
+        _connectionPoint.Advise(_sink, out _cookie);
+        if (_cookie == 0)
+            throw new InvalidOperationException("Windows WWAN SMS event subscription failed.");
     }
 
     public async Task<IReadOnlyList<RawSmsRecord>> ReadAllAsync(TimeSpan? timeout = null, CancellationToken cancellationToken = default)
