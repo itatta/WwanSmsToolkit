@@ -41,6 +41,12 @@ var part1 = new DecodedSms("+8613800138000", "甲", DateTimeOffset.UtcNow, 0x08,
 Require(assembler.Add(part2) is null, "Incomplete multipart SMS must not be emitted.");
 Require(assembler.Add(part1) == "甲乙", "Multipart SMS must be reassembled in sequence order.");
 
+var indexedAssembler = new SmsPartAssembler();
+Require(indexedAssembler.AddWithMetadata(part2, 22) is null, "Indexed multipart message should remain pending.");
+var indexedResult = indexedAssembler.AddWithMetadata(part1, 11);
+Require(indexedResult?.Body == "甲乙", "Indexed multipart message body must be reassembled.");
+Require(indexedResult.DeviceIndexes.SequenceEqual(new uint[] { 11, 22 }), "All physical SMS indexes must be retained for deletion.");
+
 var rejected = false;
 try { GsmPduEncoder.EncodeSubmit("abc123", "test"); }
 catch (ArgumentException) { rejected = true; }
