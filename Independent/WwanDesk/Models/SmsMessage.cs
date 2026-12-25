@@ -13,4 +13,5 @@ public sealed record SmsMessage
     public SmsReadState State { get; init; }
     public string? RawPdu { get; init; }
     public uint? DeviceIndex { get; init; }
+    public List<uint> DeviceIndexes { get; init; } = new();
 }
