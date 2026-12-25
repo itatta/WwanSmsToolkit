@@ -32,7 +32,7 @@ public sealed class MbnSmsTransport : IDisposable
         Marshal.ThrowExceptionForHR(hr);
         var found = new List<string>();
 
-        foreach (var item in interfaces)
+        foreach (var item in interfaces ?? Array.Empty<object>())
         {
             if (item is not IMbnInterface networkInterface) continue;
             if (networkInterface.GetInterfaceId(out var id) < 0) continue;
