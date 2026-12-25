@@ -54,27 +54,39 @@ public partial class MainWindow : Window
             var failed = 0;
             foreach (var record in records)
             {
-                if (record.Status is not (MbnMessageStatus.New or MbnMessageStatus.Old)) continue;
                 try
                 {
                     var decoded = GsmPduDecoder.DecodeDeliver(record.Pdu);
                     var assembly = _assembler.AddWithMetadata(decoded, record.Index);
                     if (assembly is null) continue;
+                    var folder = record.Status switch
+                    {
+                        MbnMessageStatus.Sent => SmsFolder.Sent,
+                        MbnMessageStatus.Draft => SmsFolder.Drafts,
+                        _ => SmsFolder.Inbox
+                    };
+                    var readState = record.Status switch
+                    {
+                        MbnMessageStatus.New => SmsReadState.Unread,
+                        MbnMessageStatus.Sent => SmsReadState.Sent,
+                        MbnMessageStatus.Draft => SmsReadState.Draft,
+                        _ => SmsReadState.Read
+                    };
                     await _store.SaveAsync(new SmsMessage
                     {
-                        Id = $"mbn:{_transport.InterfaceId}:{decoded.SentAt?.ToUnixTimeSeconds() ?? 0}:{string.Join("-", assembly.DeviceIndexes.Order())}",
-                        Folder = SmsFolder.Inbox,
+                        Id = $"mbn:{_transport.InterfaceId}:{record.Index}",
+                        Folder = folder,
                         Address = decoded.Sender,
                         Body = assembly.Body,
                         Timestamp = decoded.SentAt ?? DateTimeOffset.Now,
-                        State = record.Status == MbnMessageStatus.New ? SmsReadState.Unread : SmsReadState.Read,
+                        State = readState,
                         RawPdu = record.Pdu,
                         DeviceIndex = record.Index,
                         DeviceIndexes = assembly.DeviceIndexes.ToList()
                     });
                     saved++;
                 }
-                catch { failed++; }
+                catch (Exception ex) { failed++; _log.Warn($"短信索引 {record.Index} 解码失败：{ex.Message}"); }
             }
 
             await RefreshFromStoreAsync();
