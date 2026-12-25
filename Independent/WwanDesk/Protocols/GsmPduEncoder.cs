@@ -152,6 +152,8 @@ public static class GsmPduEncoder
 
     private static string NormalizeNumber(string number)
     {
+        if (number.Any(c => !char.IsAsciiDigit(c) && c is not '+' and not ' ' and not '-' and not '(' and not ')'))
+            throw new ArgumentException("Recipient contains unsupported characters.", nameof(number));
         var normalized = new string(number.Where(c => char.IsAsciiDigit(c) || c == '+').ToArray());
         if (normalized.StartsWith("++", StringComparison.Ordinal) || normalized.Count(c => c == '+') > 1 ||
             (normalized.Contains('+') && !normalized.StartsWith('+')) ||
