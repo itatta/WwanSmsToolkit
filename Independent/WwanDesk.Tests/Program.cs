@@ -36,7 +36,13 @@ Require(delivered.Sender == "+8613800138000", "SMS-DELIVER sender address must d
 Require(delivered.Body == "Hello", "GSM-7 packed text must decode correctly.");
 Require(delivered.SentAt is { Year: 2026, Month: 12 }, "SMS service-center timestamp must decode correctly.");
 
-var assembler = new SmsPartAssembler();
+
+var submitted = GsmPduEncoder.EncodeSubmit("+8613800138000", "sent test").Single();
+var decodedSubmit = GsmPduDecoder.DecodeDeliver("00" + submitted.PduHex);
+Require(decodedSubmit.Sender == "+8613800138000", "SMS-SUBMIT recipient must decode correctly.");
+Require(decodedSubmit.Body == "sent test", "SMS-SUBMIT text must decode correctly.");
+Require(decodedSubmit.SentAt is null, "SMS-SUBMIT has no service-center timestamp.");
+\nvar assembler = new SmsPartAssembler();
 var partTime = DateTimeOffset.UtcNow;
 var part2 = new DecodedSms("+8613800138000", "乙", partTime, 0x08, 0x31, 2, 2);
 var part1 = new DecodedSms("+8613800138000", "甲", partTime, 0x08, 0x31, 1, 2);
