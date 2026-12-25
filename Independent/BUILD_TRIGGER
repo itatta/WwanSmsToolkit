@@ -1,1 +1,1 @@
-Build after adding live SMS arrival synchronization, SMS-SUBMIT decoding and full device diagnostics.
+Build after adding missing System.IO import in diagnostics view.
