@@ -54,18 +54,19 @@ public partial class MainWindow : Window
                 try
                 {
                     var decoded = GsmPduDecoder.DecodeDeliver(record.Pdu);
-                    var body = _assembler.Add(decoded);
-                    if (body is null) continue;
+                    var assembly = _assembler.AddWithMetadata(decoded, record.Index);
+                    if (assembly is null) continue;
                     await _store.SaveAsync(new SmsMessage
                     {
                         Id = $"mbn:{_transport.InterfaceId}:{record.Index}",
                         Folder = SmsFolder.Inbox,
                         Address = decoded.Sender,
-                        Body = body,
+                        Body = assembly.Body,
                         Timestamp = decoded.SentAt ?? DateTimeOffset.Now,
                         State = record.Status == MbnMessageStatus.New ? SmsReadState.Unread : SmsReadState.Read,
                         RawPdu = record.Pdu,
-                        DeviceIndex = record.Index
+                        DeviceIndex = record.Index,
+                        DeviceIndexes = assembly.DeviceIndexes.ToList()
                     });
                     saved++;
                 }
@@ -169,14 +170,18 @@ public partial class MainWindow : Window
         if (message is null) return;
         try
         {
-            if (message.DeviceIndex is uint index)
+            var deviceIndexes = message.DeviceIndexes.Count > 0
+                ? message.DeviceIndexes
+                : message.DeviceIndex is uint singleIndex ? new List<uint> { singleIndex } : new List<uint>();
+            if (deviceIndexes.Count > 0)
             {
                 if (!_transport.IsConnected)
                 {
                     MessageBox.Show("删除设备中的短信前，请先连接 WWAN。", "WwanDesk", MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
-                await _transport.DeleteAsync(index);
+                foreach (var index in deviceIndexes)
+                    await _transport.DeleteAsync(index);
             }
             await _store.DeleteAsync(message.Id);
             await RefreshFromStoreAsync();
