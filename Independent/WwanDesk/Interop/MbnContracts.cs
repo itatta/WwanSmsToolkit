@@ -5,7 +5,7 @@ namespace WwanDesk.Interop;
 internal enum MbnReadyState : uint { Off=0, Initialized=1, SimNotInserted=2, BadSim=3, Failure=4, NotActivated=5, DeviceLocked=6, NoEsimProfile=7 }
 public enum MbnSmsFormat : uint { None=0, Pdu=1, Text=2 }
 internal enum MbnSmsFlag : uint { All=0, Index=1, New=2, Old=3, Sent=4, Draft=5 }
-internal enum MbnMessageStatus : uint { New=0, Old=1, Draft=2, Sent=3 }
+public enum MbnMessageStatus : uint { New=0, Old=1, Draft=2, Sent=3 }
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct MbnSmsFilter { public MbnSmsFlag Flag; public uint MessageIndex; }
