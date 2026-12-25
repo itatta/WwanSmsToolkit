@@ -10,7 +10,7 @@ public sealed record RawSmsRecord(uint Index, MbnMessageStatus Status, string Pd
 /// <summary>Independent adapter over the Windows Mobile Broadband SMS COM contract.</summary>
 public sealed class MbnSmsTransport : IDisposable
 {
-    private readonly ConcurrentDictionary<uint, TaskCompletionSource<IReadOnlyList<RawSmsRecord>>> _reads = new();
+    private readonly ConcurrentDictionary<uint, ReadOperation> _reads = new();
     private readonly ConcurrentDictionary<uint, TaskCompletionSource> _sends = new();
     private readonly ConcurrentDictionary<uint, TaskCompletionSource> _deletes = new();
     private IMbnInterfaceManager? _manager;
@@ -68,12 +68,12 @@ public sealed class MbnSmsTransport : IDisposable
         var filter = new MbnSmsFilter { Flag = MbnSmsFlag.All, MessageIndex = 0 };
         var hr = sms.SmsRead(ref filter, MbnSmsFormat.Pdu, out var requestId);
         Marshal.ThrowExceptionForHR(hr);
-        var tcs = new TaskCompletionSource<IReadOnlyList<RawSmsRecord>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_reads.TryAdd(requestId, tcs)) throw new InvalidOperationException("Duplicate WWAN request identifier.");
+        var operation = new ReadOperation();
+        if (!_reads.TryAdd(requestId, operation)) throw new InvalidOperationException("Duplicate WWAN request identifier.");
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(timeout ?? TimeSpan.FromSeconds(45));
-        using var registration = timeoutCts.Token.Register(() => { if (_reads.TryRemove(requestId, out var pending)) pending.TrySetCanceled(timeoutCts.Token); });
-        return await tcs.Task.ConfigureAwait(false);
+        using var registration = timeoutCts.Token.Register(() => { if (_reads.TryRemove(requestId, out var pending)) pending.Completion.TrySetCanceled(timeoutCts.Token); });
+        return await operation.Completion.Task.ConfigureAwait(false);
     }
 
     public async Task SendPduAsync(string pduWithoutSmsc, byte tpduLength, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
@@ -89,18 +89,30 @@ public sealed class MbnSmsTransport : IDisposable
         await tcs.Task.ConfigureAwait(false);
     }
 
-    private int CompleteRead(uint requestId, object[] messages, int status)
+    private int CompleteRead(uint requestId, object[] messages, bool moreMessages, int status)
     {
-        if (!_reads.TryRemove(requestId, out var pending)) return 0;
-        if (status < 0) { pending.TrySetException(Marshal.GetExceptionForHR(status) ?? new COMException("WWAN SMS read failed.", status)); return 0; }
-        var records = new List<RawSmsRecord>();
+        if (!_reads.TryGetValue(requestId, out var operation)) return 0;
+        if (status < 0)
+        {
+            if (_reads.TryRemove(requestId, out var failed))
+                failed.Completion.TrySetException(Marshal.GetExceptionForHR(status) ?? new COMException("WWAN SMS read failed.", status));
+            return 0;
+        }
+
         foreach (var value in messages ?? Array.Empty<object>())
         {
             if (value is not IMbnSmsReadPdu message) continue;
             if (message.GetIndex(out var index) < 0 || message.GetStatus(out var state) < 0 || message.GetPduData(out var pdu) < 0) continue;
-            records.Add(new RawSmsRecord(index, state, pdu));
+            lock (operation.Records) operation.Records.Add(new RawSmsRecord(index, state, pdu));
         }
-        pending.TrySetResult(records);
+
+        // Windows may invoke OnSmsReadComplete repeatedly for one request while moreMsgs is TRUE.
+        if (!moreMessages && _reads.TryRemove(requestId, out var completed))
+        {
+            IReadOnlyList<RawSmsRecord> snapshot;
+            lock (completed.Records) snapshot = completed.Records.ToArray();
+            completed.Completion.TrySetResult(snapshot);
+        }
         return 0;
     }
 
@@ -140,13 +152,19 @@ public sealed class MbnSmsTransport : IDisposable
         _connectionPoint = null; _cookie = 0; _sink = null; _sms = null; InterfaceId = null;
         if (_manager is not null) { try { Marshal.FinalReleaseComObject(_manager); } catch { } }
         _manager = null;
-        foreach (var pending in _reads.Values) pending.TrySetCanceled();
+        foreach (var pending in _reads.Values) pending.Completion.TrySetCanceled();
         foreach (var pending in _sends.Values) pending.TrySetCanceled();
         foreach (var pending in _deletes.Values) pending.TrySetCanceled();
         _reads.Clear(); _sends.Clear(); _deletes.Clear();
     }
 
     public void Dispose() => Disconnect();
+
+    private sealed class ReadOperation
+    {
+        public TaskCompletionSource<IReadOnlyList<RawSmsRecord>> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public List<RawSmsRecord> Records { get; } = new();
+    }
 
     [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
     public sealed class SmsEventSink : IMbnSmsEventSink
@@ -156,7 +174,7 @@ public sealed class MbnSmsTransport : IDisposable
         public int OnSmsConfigurationChange(IntPtr sms) => 0;
         public int OnSetSmsConfigurationComplete(IntPtr sms, uint requestId, int status) => 0;
         public int OnSmsSendComplete(IntPtr sms, uint requestId, int status) => _owner.CompleteSend(requestId, status);
-        public int OnSmsReadComplete(IntPtr sms, MbnSmsFormat format, object[] messages, bool moreMessages, uint requestId, int status) => _owner.CompleteRead(requestId, messages, status);
+        public int OnSmsReadComplete(IntPtr sms, MbnSmsFormat format, object[] messages, bool moreMessages, uint requestId, int status) => _owner.CompleteRead(requestId, messages, moreMessages, status);
         public int OnSmsNewClass0Message(IntPtr sms, MbnSmsFormat format, object[] messages) => 0;
         public int OnSmsDeleteComplete(IntPtr sms, uint requestId, int status) => _owner.CompleteDelete(requestId, status);
         public int OnSmsStatusChange(IntPtr sms) => 0;
