@@ -1,1 +1,1 @@
-Build after fixing SMS-SUBMIT TP-VP decoding and STA COM diagnostics.
+Rebuild after matching known-good SMSC-prefixed PDU submission and adding MBN callback HRESULT diagnostics.
