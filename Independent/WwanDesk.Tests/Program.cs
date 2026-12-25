@@ -34,6 +34,7 @@ foreach (var part in gsm161.Concat(chinese71))
 var delivered = GsmPduDecoder.DecodeDeliver("00000D91683108108300F000006221523100000005C8329BFD06");
 Require(delivered.Sender == "+8613800138000", "SMS-DELIVER sender address must decode correctly.");
 Require(delivered.Body == "Hello", "GSM-7 packed text must decode correctly.");
+Require(delivered.SentAt?.Year == 2026 && delivered.SentAt.Value.Month == 12, "SMS service-center timestamp must decode correctly.");
 
 var assembler = new SmsPartAssembler();
 var partTime = DateTimeOffset.UtcNow;
