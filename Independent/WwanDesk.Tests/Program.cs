@@ -44,7 +44,8 @@ Require(assembler.Add(part1) == "甲乙", "Multipart SMS must be reassembled in 
 var indexedAssembler = new SmsPartAssembler();
 Require(indexedAssembler.AddWithMetadata(part2, 22) is null, "Indexed multipart message should remain pending.");
 var indexedResult = indexedAssembler.AddWithMetadata(part1, 11);
-Require(indexedResult?.Body == "甲乙", "Indexed multipart message body must be reassembled.");
+if (indexedResult is null) throw new InvalidOperationException("Indexed multipart message was not completed.");
+Require(indexedResult.Body == "甲乙", "Indexed multipart message body must be reassembled.");
 Require(indexedResult.DeviceIndexes.SequenceEqual(new uint[] { 11, 22 }), "All physical SMS indexes must be retained for deletion.");
 
 var rejected = false;
