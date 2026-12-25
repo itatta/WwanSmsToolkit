@@ -58,7 +58,7 @@ public partial class MainWindow : Window
                     if (assembly is null) continue;
                     await _store.SaveAsync(new SmsMessage
                     {
-                        Id = $"mbn:{_transport.InterfaceId}:{record.Index}",
+                        Id = $"mbn:{_transport.InterfaceId}:{decoded.SentAt?.ToUnixTimeSeconds() ?? 0}:{string.Join("-", assembly.DeviceIndexes.Order())}",
                         Folder = SmsFolder.Inbox,
                         Address = decoded.Sender,
                         Body = assembly.Body,
