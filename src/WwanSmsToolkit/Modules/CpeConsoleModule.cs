@@ -22,8 +22,10 @@ public class CpeConsoleModule : IWwanFeatureModule
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
 
     public string Id => ModuleId;
-    public string DisplayName => "5G CPE 控制台";
-    public string Description => "高通 QMI 5G 射频仪表盘、锁频段/制式、QoS/QCI 与短信自动转发";
+    public string DisplayName => Services.LocalizationService.T("Nav_CpeConsole", "5G CPE 控制台");
+    public string Description => Services.LocalizationService.L(
+        "高通 QMI 5G 射频仪表盘、锁频段/制式、QoS/QCI 与短信自动转发",
+        "Qualcomm QMI 5G RF dashboard, RAT/Band lock, GNSS Skyplot, QoS/QCI & SMS Webhook forwarding");
     public string IconGlyph => "\uE958"; // Cellular / Antenna
     public int Order => 10;
     public string Version => "1.0.0";
@@ -31,7 +33,7 @@ public class CpeConsoleModule : IWwanFeatureModule
     public void Initialize(IWwanHostContext hostContext)
     {
         _host = hostContext;
-        _qmi = new QmiClient(hostContext.WwanService, hostContext.LogService);
+        _qmi = new QmiClient(hostContext.WwanService, hostContext.LogService, hostContext.DataDirectory);
 
         // 挂接新短信事件用于自动转发
         _host.WwanService.NewSmsReceived += OnNewSmsReceived;
@@ -46,6 +48,39 @@ public class CpeConsoleModule : IWwanFeatureModule
     public void OnActivated()
     {
         _view?.RefreshUnlockStateAndData();
+    }
+
+    public void OnSystemResumed()
+    {
+        _qmi?.ResetSessionCache();
+    }
+
+    /// <summary>
+    /// 锁屏/休眠唤醒后的轻量健康探测：先尝试直接用现有 QMI 会话刷新一次，
+    /// 如果会话依然存活就无需暴力销毁重建 COM 通道；同时同步更新 CPE 控制台界面。
+    /// </summary>
+    public async Task<bool> ProbeAndRefreshAfterWakeAsync()
+    {
+        if (!_host.Settings.IsCpeConsoleUnlocked || !_host.WwanService.Status.IsConnected)
+            return false;
+
+        var snap = await _qmi.QueryFullSnapshotAsync();
+        bool alive = snap != null && (snap.HasNr || snap.HasLte || (!string.IsNullOrEmpty(snap.Apn) && snap.Apn != "-"));
+        if (alive && snap != null)
+        {
+            if (snap.HasNr || snap.HasLte)
+                _host.WwanService.ApplyQmiSnapshotToStatus(snap);
+
+            if (_view != null)
+                await _view.Dispatcher.InvokeAsync(() => _view.RefreshAfterWake());
+        }
+        return alive;
+    }
+
+    public void TriggerViewRefreshAfterWake()
+    {
+        if (_view != null)
+            _ = _view.Dispatcher.InvokeAsync(() => _view.RefreshAfterWake());
     }
 
     public async Task RefreshBottomBarFromQmiAsync()
@@ -111,5 +146,6 @@ public class CpeConsoleModule : IWwanFeatureModule
     public void Shutdown()
     {
         _view?.StopAutoRefresh();
+        try { _qmi?.ReleaseAllClientIdsAsync().Wait(1500); } catch { }
     }
 }

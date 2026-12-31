@@ -22,8 +22,10 @@ public partial class CpeConsoleView : UserControl
     private readonly List<SignalSample> _samples = new();
     private int _hoverIndex = -1;
     private string _lastBandKey = string.Empty;
+    private string _lastApn = string.Empty;
     private QmiGnssFix? _lastGnssFix;
     private bool _gnssRunning;
+    private bool _isRefreshingRf;
 
     public CpeConsoleView(IWwanHostContext host, QmiClient qmi)
     {
@@ -32,6 +34,12 @@ public partial class CpeConsoleView : UserControl
         InitializeComponent();
 
         _qmi.GnssUpdated += fix => Dispatcher.BeginInvoke(() => UpdateGnssUi(fix));
+        Services.LocalizationService.LanguageChanged += () => Dispatcher.BeginInvoke(() =>
+        {
+            RefreshUnlockStateAndData();
+            if (_lastGnssFix != null) UpdateGnssUi(_lastGnssFix);
+            else RedrawSkyplot();
+        });
 
         _timer.Interval = TimeSpan.FromSeconds(5);
         _timer.Tick += async (_, _) =>
@@ -47,8 +55,16 @@ public partial class CpeConsoleView : UserControl
     public void RefreshUnlockStateAndData()
     {
         var s = _host.Settings;
-        TxtProbe1State.Text = (s.ProbeCapabilityPassed ? "✔" : "○") + " 探针 1：检测高通 QMI-over-MBIM 服务" + (s.ProbeCapabilityPassed ? "（已通过）" : "（未通过）");
-        TxtProbe2State.Text = (s.ProbeQmiHandshakePassed ? "✔" : "○") + " 探针 2：QMI 5G 通道只读握手测试" + (s.ProbeQmiHandshakePassed ? "（已通过）" : "（未通过）");
+        TxtProbe1State.Text = (s.ProbeCapabilityPassed ? "✔" : "○") +
+            Services.LocalizationService.L(" 探针 1：检测高通 QMI-over-MBIM 服务", " Probe 1: Detect Qualcomm QMI-over-MBIM Service") +
+            (s.ProbeCapabilityPassed
+                ? Services.LocalizationService.L("（已通过）", " (Passed)")
+                : Services.LocalizationService.L("（未通过）", " (Not Passed)"));
+        TxtProbe2State.Text = (s.ProbeQmiHandshakePassed ? "✔" : "○") +
+            Services.LocalizationService.L(" 探针 2：QMI 5G 通道只读握手测试", " Probe 2: QMI 5G Read-Only Handshake Test") +
+            (s.ProbeQmiHandshakePassed
+                ? Services.LocalizationService.L("（已通过）", " (Passed)")
+                : Services.LocalizationService.L("（未通过）", " (Not Passed)"));
 
         if (s.IsCpeConsoleUnlocked)
         {
@@ -79,7 +95,7 @@ public partial class CpeConsoleView : UserControl
     private async void BtnRunProbesNow_Click(object sender, RoutedEventArgs e)
     {
         BtnRunProbesNow.IsEnabled = false;
-        TxtProbeHint.Text = "正在执行两项只读探针检测...";
+        TxtProbeHint.Text = Services.LocalizationService.L("正在执行两项只读探针检测...", "Running both read-only probes...");
         try
         {
             var (qmiFound, _) = _host.WwanService.RunCapabilityProbe();
@@ -92,7 +108,9 @@ public partial class CpeConsoleView : UserControl
 
             RefreshUnlockStateAndData();
             if (!updated.IsCpeConsoleUnlocked)
-                TxtProbeHint.Text = "未完全通过检测（当前设备可能未开放高通 QMI 通道或未连接 WWAN 网卡）。";
+                TxtProbeHint.Text = Services.LocalizationService.L(
+                    "未完全通过检测（当前设备可能未开放高通 QMI 通道或未连接 WWAN 网卡）。",
+                    "Probes did not pass (Qualcomm QMI-over-MBIM may be unavailable or no WWAN modem connected).");
         }
         finally
         {
@@ -100,8 +118,18 @@ public partial class CpeConsoleView : UserControl
         }
     }
 
+    public void RefreshAfterWake()
+    {
+        if (_host.Settings.IsCpeConsoleUnlocked)
+        {
+            _ = RefreshRfAsync();
+            _ = RefreshHardwareHealthAsync();
+        }
+    }
+
     private async void BtnRefreshNow_Click(object sender, RoutedEventArgs e)
     {
+        await Task.Run(() => _host.WwanService.RefreshDeviceStatus(forceRequeryInterface: true));
         await RefreshRfAsync();
         await RefreshHardwareHealthAsync();
     }
@@ -116,42 +144,95 @@ public partial class CpeConsoleView : UserControl
 
     private async Task RefreshRfAsync()
     {
+        if (_isRefreshingRf) return;
+        _isRefreshingRf = true;
+        try
+        {
+            await RefreshRfCoreAsync();
+        }
+        finally
+        {
+            _isRefreshingRf = false;
+        }
+    }
+
+    private async Task RefreshRfCoreAsync()
+    {
         var snap = await _qmi.QueryFullSnapshotAsync();
         if (snap == null) return;
 
         if (snap.HasNr || snap.HasLte)
             _host.WwanService.ApplyQmiSnapshotToStatus(snap);
 
-        TxtNrBand.Text = snap.HasNr
-            ? (string.IsNullOrEmpty(snap.NrBandwidth) ? snap.NrBand : $"{snap.NrBand}  ({snap.NrBandwidth})")
-            : "-";
-        TxtNrArfcn.Text = snap.HasNr && snap.NrArfcn > 0 ? snap.NrArfcn.ToString() : "-";
-        TxtNrRsrp.Text = snap.NrRsrpDbm.HasValue ? $"{snap.NrRsrpDbm.Value} dBm" : "-";
-        TxtNrSinr.Text = snap.NrSinrDb.HasValue ? $"{snap.NrSinrDb.Value:0.#} dB" : "-";
-        TxtNrRsrq.Text = snap.NrRsrqDb.HasValue ? $"{snap.NrRsrqDb.Value:0.#} dB" : "-";
+        // 若检测到数据承载 APN 发生变化（例如换卡导致 ctnet -> 3GNET），触发轻量级 SIM 换卡检测
+        if (!string.IsNullOrEmpty(snap.Apn) && snap.Apn != "-")
+        {
+            if (!string.IsNullOrEmpty(_lastApn) && !string.Equals(_lastApn, snap.Apn, StringComparison.OrdinalIgnoreCase))
+            {
+                _ = Task.Run(() => _host.WwanService.CheckForSimSwap());
+            }
+            _lastApn = snap.Apn;
+        }
 
-        TxtLteBand.Text = snap.HasLte
-            ? (string.IsNullOrEmpty(snap.LteBandwidth) ? snap.LteBand : $"{snap.LteBand}  ({snap.LteBandwidth})")
-            : "-";
-        TxtLteEarfcn.Text = snap.HasLte && snap.LteEarfcn > 0 ? snap.LteEarfcn.ToString() : "-";
+        var st = _host.WwanService.Status;
+        TxtCzImei.Text = st.DeviceId;
+        TxtCzOperator.Text = st.ProviderName;
+        TxtCzImsi.Text = st.SubscriberId;
+        TxtCzIccid.Text = st.SimIccId;
+        TxtCzPhone.Text = st.PhoneNumber;
+
+        string pid = st.ProviderId ?? "";
+        TxtCzMccMnc.Text = pid.Length >= 5 ? $"MCC {pid[..3]}  /  MNC {pid[3..]}" : pid;
+
+        TxtApnQci.Text = $"{snap.Apn}  |  {(snap.Qci.HasValue ? $"QCI {snap.Qci.Value}" : "QCI -")}";
+        bool hasRx = snap.MaxRxMbps.HasValue && snap.MaxRxMbps.Value > 0;
+        bool hasTx = snap.MaxTxMbps.HasValue && snap.MaxTxMbps.Value > 0;
+        string linkPart = (hasTx && hasRx)
+            ? $"↑ {snap.MaxTxMbps!.Value:0} / ↓ {snap.MaxRxMbps!.Value:0} Mbps"
+            : (hasRx ? $"↓ {snap.MaxRxMbps!.Value:0} Mbps"
+            : (hasTx ? $"↑ {snap.MaxTxMbps!.Value:0} Mbps" : "-"));
+        string livePart = (snap.LiveRxMbps.HasValue || snap.LiveTxMbps.HasValue)
+            ? $"  ({Services.LocalizationService.L("实时", "Live")} ↓ {snap.LiveRxMbps ?? 0:0.0} / ↑ {snap.LiveTxMbps ?? 0:0.0} Mbps)"
+            : string.Empty;
+        TxtRates.Text = linkPart == "-" ? "-" : linkPart + livePart;
+        TxtIpMtu.Text = $"{snap.IpAddress} / MTU {snap.Mtu?.ToString() ?? "-"}";
+
+        TxtCzDataNet.Text = st.DataClass;
+        TxtCzCellType.Text = snap.HasNr ? (snap.HasLte ? "NR5G + LTE" : "NR5G") : (snap.HasLte ? "LTE" : "-");
+        TxtCzTac.Text = snap.ServingTac?.ToString() ?? "-";
+        TxtCzPci.Text = snap.ServingPci?.ToString() ?? "-";
+        TxtCzEci.Text = snap.ServingCellId?.ToString() ?? "-";
+
+        string arfcnText = snap.HasNr && snap.NrArfcn > 0
+            ? $"NR {snap.NrArfcn}" + (snap.HasLte && snap.LteEarfcn > 0 ? $"  /  LTE {snap.LteEarfcn}" : "")
+            : (snap.HasLte && snap.LteEarfcn > 0 ? $"LTE {snap.LteEarfcn}" : "-");
+        TxtCzArfcn.Text = arfcnText;
+
+        double? freqMhz = snap.HasNr && snap.NrArfcn > 0
+            ? MbimCellParser.NrArfcnToFreqMhz(snap.NrArfcn)
+            : (snap.HasLte && snap.LteEarfcn > 0 ? MbimCellParser.EarfcnToFreqMhz(snap.LteEarfcn) : null);
+        TxtCzFreq.Text = freqMhz.HasValue ? $"{freqMhz.Value:0.0} MHz" : "-";
+
+        string mainBand = snap.HasNr
+            ? (string.IsNullOrEmpty(snap.NrBandwidth) ? snap.NrBand : $"{snap.NrBand} ({snap.NrBandwidth})")
+            : (snap.HasLte ? snap.LteBand : "-");
+        TxtCzBand.Text = mainBand;
+
+        TxtNrRsrp.Text = snap.NrRsrpDbm.HasValue ? $"{snap.NrRsrpDbm.Value} dBm" : "-";
+        // 若本次 SINR 为 DRX 休眠占位值被过滤(null)，优先显示状态中保留的最近有效值
+        double? displayNrSinr = snap.NrSinrDb ?? (snap.HasNr ? st.NrSinrDb : null);
+        TxtNrSinr.Text = displayNrSinr.HasValue ? $"{displayNrSinr.Value:0.#} dB" : "-";
+        TxtNrRsrq.Text = snap.NrRsrqDb.HasValue ? $"{snap.NrRsrqDb.Value:0.#} dB" : "-";
+        TxtLteBand.Text = snap.HasLte ? snap.LteBand : "-";
         TxtLteRsrp.Text = snap.LteRsrpDbm.HasValue
             ? $"{snap.LteRsrpDbm.Value} dBm / {(snap.LteRsrqDb.HasValue ? $"{snap.LteRsrqDb.Value} dB" : "-")}"
             : "-";
-        TxtLteSnr.Text = snap.LteSnrDb.HasValue
-            ? $"{snap.LteSnrDb.Value:0.#} dB / {(snap.LteRssiDbm.HasValue ? $"{snap.LteRssiDbm.Value} dBm" : "-")}"
-            : "-";
-        TxtCellIds.Text = $"PCI={snap.ServingPci?.ToString() ?? "-"}, TAC={snap.ServingTac?.ToString() ?? "-"}, CellID={snap.ServingCellId?.ToString() ?? "-"}";
 
-        TxtApn.Text = snap.Apn;
-        TxtRates.Text = (snap.MaxRxMbps.HasValue || snap.MaxTxMbps.HasValue)
-            ? $"下行 {snap.MaxRxMbps?.ToString("0.#") ?? "-"} Mbps / 上行 {snap.MaxTxMbps?.ToString("0.#") ?? "-"} Mbps"
-            : "-";
-        TxtIpMtu.Text = $"{snap.IpAddress} / MTU {snap.Mtu?.ToString() ?? "-"}";
-        TxtQci.Text = snap.Qci.HasValue ? $"QCI {snap.Qci.Value}" : "未上报 / 随承载动态分配";
-
-        // 更新波形图采样
+        // 更新波形图采样（过滤掉 DRX 占位值，若 RSRP 有效但 SINR 瞬时为 null 则沿用上一有效 SINR）
         int? rsrp = snap.NrRsrpDbm ?? snap.LteRsrpDbm;
         double? sinr = snap.NrSinrDb ?? snap.LteSnrDb;
+        if (!sinr.HasValue && rsrp.HasValue && _samples.Count > 0)
+            sinr = _samples[^1].Sinr;
         if (rsrp.HasValue || sinr.HasValue)
         {
             _samples.Add(new SignalSample(DateTime.Now, rsrp, sinr));
@@ -351,16 +432,162 @@ public partial class CpeConsoleView : UserControl
     private void UpdateGnssUi(QmiGnssFix fix)
     {
         _lastGnssFix = fix;
-        TxtGnssStatus.Text = fix.SessionStatus;
-        TxtGnssSats.Text = $"{fix.SatellitesInView} 颗可见 / {fix.SatellitesUsed} 颗参与定位";
-        TxtGnssConstellations.Text = fix.Constellations;
-        TxtGnssLatLon.Text = (fix.Latitude.HasValue && fix.Longitude.HasValue)
-            ? $"{fix.Latitude.Value:F6}, {fix.Longitude.Value:F6}"
-            : "-";
-        TxtGnssAlt.Text = fix.AltitudeMeters.HasValue ? $"{fix.AltitudeMeters.Value:0.0} m" : "-";
-        TxtGnssSpeed.Text = fix.SpeedKmh.HasValue ? $"{fix.SpeedKmh.Value:0.0} km/h" : "-";
-        TxtGnssAcc.Text = fix.AccuracyMeters.HasValue ? $"±{fix.AccuracyMeters.Value:0.0} m" : "-";
-        TxtGnssTime.Text = fix.Timestamp.ToString("HH:mm:ss");
+        bool en = Services.LocalizationService.IsEnglish;
+        TxtGnssStatus.Text = en ? fix.SessionStatus switch
+        {
+            "已定位 (3D Fix)" => "3D Fix",
+            "搜星中..." => "Searching...",
+            "定位超时/信号弱" => "Timeout / Weak Signal",
+            "已停止定位" => "Stopped",
+            "未启动" => "Idle",
+            _ => fix.SessionStatus
+        } : fix.SessionStatus;
+        TxtGnssSats.Text = en
+            ? $"{fix.SatellitesInView} visible / {fix.SatellitesTracked} tracked / {fix.SatellitesUsed} used"
+            : $"{fix.SatellitesInView} 颗可见 / {fix.SatellitesTracked} 颗跟踪 / {fix.SatellitesUsed} 颗使用";
+        string constText = string.IsNullOrWhiteSpace(fix.Constellations) || fix.Constellations == "-"
+            ? (en ? "GPS / BeiDou" : "GPS / 北斗")
+            : (en ? fix.Constellations.Replace("北斗", "BeiDou") : fix.Constellations);
+        TxtGnssConstellations.Text = constText;
+        TxtGnssLon.Text = fix.Longitude.HasValue ? $"{fix.Longitude.Value:F6}" : "-";
+        TxtGnssLat.Text = fix.Latitude.HasValue ? $"{fix.Latitude.Value:F6}" : "-";
+        TxtGnssAlt.Text = fix.AltitudeMeters.HasValue ? $"{fix.AltitudeMeters.Value:0.#}" : "-";
+        TxtGnssHeading.Text = fix.HeadingDeg.HasValue
+            ? $"{fix.HeadingDeg.Value:0.##}°"
+            : (fix.SpeedMps.HasValue && fix.SpeedMps.Value < 0.05 ? Services.LocalizationService.L("静止 (-)", "Stationary (-)") : "-");
+        TxtGnssSpeed.Text = fix.SpeedMps.HasValue ? $"{fix.SpeedMps.Value:0.00} m/s ({fix.SpeedKmh:0.#} km/h)" : "-";
+        TxtGnssAcc.Text = fix.AccuracyMeters.HasValue ? $"{fix.AccuracyMeters.Value:0.#}" : "-";
+        TxtGnssTime.Text = en ? $"Updated {fix.Timestamp:HH:mm:ss}" : $"更新于 {fix.Timestamp:HH:mm:ss}";
+        GnssSatGrid.ItemsSource = fix.Satellites.ToList();
+        RedrawSkyplot();
+    }
+
+    private void SkyplotCanvas_SizeChanged(object sender, SizeChangedEventArgs e) => RedrawSkyplot();
+
+    private void RedrawSkyplot()
+    {
+        double w = SkyplotCanvas.ActualWidth;
+        double h = SkyplotCanvas.ActualHeight;
+        if (w < 80 || h < 80) return;
+
+        SkyplotCanvas.Children.Clear();
+
+        double cx = w / 2.0;
+        double cy = h / 2.0 + 18;
+        double maxR = Math.Min(w - 48, h - 72) / 2.0;
+        if (maxR < 30) return;
+
+        var ringStroke = new SolidColorBrush(Color.FromArgb(90, 128, 128, 128));
+        var ringFillOuter = new SolidColorBrush(Color.FromArgb(24, 128, 128, 128));
+        var ringFillInner = new SolidColorBrush(Color.FromArgb(32, 128, 128, 128));
+
+        // 三层同心圆（0° / 30° / 60° 高度角）
+        double[] radii = { maxR, maxR * 2.0 / 3.0, maxR / 3.0 };
+        for (int i = 0; i < radii.Length; i++)
+        {
+            double r = radii[i];
+            var circle = new Ellipse
+            {
+                Width = r * 2, Height = r * 2,
+                Stroke = ringStroke, StrokeThickness = 1,
+                Fill = i == 0 ? ringFillOuter : (i == 2 ? ringFillInner : Brushes.Transparent)
+            };
+            Canvas.SetLeft(circle, cx - r);
+            Canvas.SetTop(circle, cy - r);
+            SkyplotCanvas.Children.Add(circle);
+        }
+
+        // 十字方位线 + N / E / S / W 标注
+        SkyplotCanvas.Children.Add(new Line { X1 = cx - maxR, X2 = cx + maxR, Y1 = cy, Y2 = cy, Stroke = ringStroke, StrokeThickness = 0.8 });
+        SkyplotCanvas.Children.Add(new Line { X1 = cx, X2 = cx, Y1 = cy - maxR, Y2 = cy + maxR, Stroke = ringStroke, StrokeThickness = 0.8 });
+
+        void AddDir(string t, double x, double y)
+        {
+            var tb = new TextBlock { Text = t, FontSize = 10, FontWeight = FontWeights.SemiBold, Opacity = 0.65 };
+            Canvas.SetLeft(tb, x); Canvas.SetTop(tb, y);
+            SkyplotCanvas.Children.Add(tb);
+        }
+        AddDir("N", cx - 4, cy - maxR - 14);
+        AddDir("S", cx - 3, cy + maxR + 1);
+        AddDir("W", cx - maxR - 13, cy - 7);
+        AddDir("E", cx + maxR + 4, cy - 7);
+
+        var sats = _lastGnssFix?.Satellites ?? new List<QmiSatelliteItem>();
+
+        // 左上角各星座国旗图例与数量
+        var grouped = sats.GroupBy(s => s.System).OrderByDescending(g => g.Count()).ToList();
+        double ly = 4;
+        foreach (var g in grouped)
+        {
+            var flagImg = new Image
+            {
+                Source = Helpers.FlagIconHelper.GetFlagForConstellation(g.Key),
+                Width = 16,
+                Height = 11,
+                Stretch = Stretch.Uniform
+            };
+            Canvas.SetLeft(flagImg, 4);
+            Canvas.SetTop(flagImg, ly + 2);
+            SkyplotCanvas.Children.Add(flagImg);
+
+            string legendName = Services.LocalizationService.IsEnglish && g.Key == "北斗" ? "BeiDou" : g.Key;
+            var lbl = new TextBlock { Text = $"{legendName} {g.Count()}", FontSize = 11, Opacity = 0.85 };
+            Canvas.SetLeft(lbl, 24);
+            Canvas.SetTop(lbl, ly);
+            SkyplotCanvas.Children.Add(lbl);
+            ly += 18;
+        }
+
+        // 在极坐标雷达图上绘制每颗卫星的国旗图标与 SVID
+        foreach (var sat in sats)
+        {
+            if (sat.ElevationDeg <= 0 && sat.AzimuthDeg <= 0) continue;
+            double r = maxR * (1.0 - Math.Clamp(sat.ElevationDeg, 0, 90) / 90.0);
+            double rad = (sat.AzimuthDeg - 90.0) * Math.PI / 180.0;
+            double sx = cx + r * Math.Cos(rad);
+            double sy = cy + r * Math.Sin(rad);
+
+            double fw = sat.UsedInFix ? 16 : 13;
+            double fh = sat.UsedInFix ? 11 : 9;
+
+            var badge = new Border
+            {
+                Width = fw,
+                Height = fh,
+                CornerRadius = new CornerRadius(1.5),
+                Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    Color = Colors.Black,
+                    BlurRadius = 4,
+                    ShadowDepth = 1,
+                    Opacity = 0.28
+                },
+                Child = new Image
+                {
+                    Source = sat.FlagIcon,
+                    Width = fw,
+                    Height = fh,
+                    Stretch = Stretch.Fill
+                },
+                ToolTip = Services.LocalizationService.IsEnglish
+                    ? $"{sat.DisplaySystem} SV#{sat.SvId} | C/N0: {sat.SnrText} | Elev: {sat.ElevationText} | Azim: {sat.AzimuthText}"
+                    : $"{sat.System} SV#{sat.SvId} | SNR: {sat.SnrText} | 仰角: {sat.ElevationText} | 方位: {sat.AzimuthText}"
+            };
+            Canvas.SetLeft(badge, sx - badge.Width / 2.0);
+            Canvas.SetTop(badge, sy - badge.Height / 2.0);
+            SkyplotCanvas.Children.Add(badge);
+
+            var idLbl = new TextBlock
+            {
+                Text = sat.SvId.ToString(),
+                FontSize = 9,
+                FontWeight = FontWeights.SemiBold,
+                Opacity = 0.88
+            };
+            Canvas.SetLeft(idLbl, sx + fw / 2.0 + 2);
+            Canvas.SetTop(idLbl, sy - 6);
+            SkyplotCanvas.Children.Add(idLbl);
+        }
     }
 
     private void BtnCopyGnss_Click(object sender, RoutedEventArgs e)
@@ -386,21 +613,44 @@ public partial class CpeConsoleView : UserControl
     {
         var hw = await _qmi.QueryHardwareHealthAsync();
         TxtSarState.Text = hw.SarState;
-        TxtTxPower.Text = hw.TxPowerDbm.HasValue ? $"{hw.TxPowerDbm.Value:0.0} dBm" : "空闲 / 未发射";
+        TxtTxPower.Text = hw.TxPowerDbm.HasValue ? $"{hw.TxPowerDbm.Value:0.0} dBm" : Services.LocalizationService.L("空闲 / 未发射", "Idle / Not Transmitting");
         TxtModemTemps.Text = hw.Temperatures;
         SimSlotsGrid.ItemsSource = hw.Slots;
+
+        // 若 QMI UIM 检测到当前激活卡槽的 ICCID 与初始 SIM 不一致，触发轻量级换卡检测弹窗
+        var activeSlot = hw.Slots.FirstOrDefault(x => x.IsActive && !string.IsNullOrWhiteSpace(x.IccId) && x.IccId != "-");
+        if (activeSlot != null && !string.Equals(activeSlot.IccId, _host.WwanService.Status.SimIccId, StringComparison.OrdinalIgnoreCase))
+        {
+            _ = Task.Run(() => _host.WwanService.CheckForSimSwap());
+        }
     }
 
     private async void BtnSwitchSlot1_Click(object sender, RoutedEventArgs e) => await SwitchSlotWithConfirmAsync(1);
     private async void BtnSwitchSlot2_Click(object sender, RoutedEventArgs e) => await SwitchSlotWithConfirmAsync(2);
 
+    private void BtnOpenWinCellular_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("ms-settings:network-cellular") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            TxtSlotHint.Text = $"打开 Windows 手机网络设置失败: {ex.Message}";
+        }
+    }
+
     private async Task SwitchSlotWithConfirmAsync(int slot)
     {
-        if (MessageBox.Show($"确定要切换至卡槽 {slot} 吗？切换过程中移动网络会短暂断开并重新注册。",
-            "切换 SIM / eSIM 卡槽", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+        if (MessageBox.Show(
+            Services.LocalizationService.L(
+                $"确定要切换至卡槽 {slot} 吗？切换过程中移动网络会短暂断开并重新注册。",
+                $"Switch to SIM slot {slot}? Cellular connectivity will briefly disconnect and re-register."),
+            Services.LocalizationService.L("切换 SIM / eSIM 卡槽", "Switch SIM / eSIM Slot"),
+            MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
-        TxtSlotHint.Text = $"正在切换至卡槽 {slot}...";
+        TxtSlotHint.Text = Services.LocalizationService.L($"正在切换至卡槽 {slot}...", $"Switching to slot {slot}...");
         var (_, msg) = await _qmi.SwitchSimSlotAsync(slot);
         TxtSlotHint.Text = msg;
         await Task.Delay(2000);
@@ -409,19 +659,19 @@ public partial class CpeConsoleView : UserControl
 
     private async void BtnProbeFcc_Click(object sender, RoutedEventArgs e)
     {
-        TxtFccResult.Text = "正在通过 QMI DMS 检测 FCC 锁与匹配 WWAN 硬件特征库...";
+        TxtFccResult.Text = Services.LocalizationService.L("正在通过 QMI DMS 检测 FCC 锁与匹配 WWAN 硬件特征库...", "Checking FCC lock and matching WWAN hardware profile via QMI DMS...");
         TxtFccResult.Text = await _qmi.ProbeFccLockAndWhitelistAsync();
     }
 
     private async void BtnProbeCarrierLock_Click(object sender, RoutedEventArgs e)
     {
-        TxtCarrierLockResult.Text = "正在通过 QMI UIM 检测 SIM 运营商网络锁状态...";
+        TxtCarrierLockResult.Text = Services.LocalizationService.L("正在通过 QMI UIM 检测 SIM 运营商网络锁状态...", "Checking SIM carrier network lock via QMI UIM...");
         TxtCarrierLockResult.Text = await _qmi.ProbeCarrierSimLockAsync();
     }
 
     private async void BtnProbeVoice_Click(object sender, RoutedEventArgs e)
     {
-        TxtVoiceResult.Text = "正在检测基带 QMI VOICE (0x09) 语音服务...";
+        TxtVoiceResult.Text = Services.LocalizationService.L("正在检测基带 QMI VOICE (0x09) 语音服务...", "Probing modem QMI VOICE (0x09) service...");
         TxtVoiceResult.Text = await _qmi.ProbeVoiceCapabilityAsync();
     }
 
@@ -430,10 +680,10 @@ public partial class CpeConsoleView : UserControl
         string num = TxtDialNumber.Text.Trim();
         if (string.IsNullOrEmpty(num))
         {
-            TxtVoiceResult.Text = "请先输入要拨打的测试号码。";
+            TxtVoiceResult.Text = Services.LocalizationService.L("请先输入要拨打的测试号码。", "Please enter a test phone number first.");
             return;
         }
-        TxtVoiceResult.Text = $"正在向 {num} 发起 QMI 语音拨号...";
+        TxtVoiceResult.Text = Services.LocalizationService.L($"正在向 {num} 发起 QMI 语音拨号...", $"Dialing {num} via QMI VOICE...");
         var (_, msg) = await _qmi.DialVoiceCallAsync(num);
         TxtVoiceResult.Text = msg;
     }
@@ -472,7 +722,7 @@ public partial class CpeConsoleView : UserControl
             .Select(c => int.Parse(c.Tag.ToString()!)).ToList();
 
         BtnApplyLock.IsEnabled = false;
-        TxtLockStatus.Text = "正在向基带下发 QMI 制式/频段偏好...";
+        TxtLockStatus.Text = Services.LocalizationService.L("正在向基带下发 QMI 制式/频段偏好...", "Applying QMI RAT/Band selection preference...");
         try
         {
             var (ok, msg) = await _qmi.SetSelectionPreferenceAsync(rat, lteBands, nrBands, resetAllBands: false);
@@ -493,7 +743,7 @@ public partial class CpeConsoleView : UserControl
         foreach (var cb in LteBandsPanel.Children.OfType<CheckBox>()) cb.IsChecked = false;
 
         BtnResetBands.IsEnabled = false;
-        TxtLockStatus.Text = "正在恢复全频段默认配置...";
+        TxtLockStatus.Text = Services.LocalizationService.L("正在恢复全频段默认配置...", "Resetting all bands to hardware defaults...");
         try
         {
             var (_, msg) = await _qmi.SetSelectionPreferenceAsync(PreferredRatMode.Auto5G4G, null, null, resetAllBands: true);
@@ -523,7 +773,7 @@ public partial class CpeConsoleView : UserControl
         s.SmsForwardWebhookUrl = TxtWebhookUrl.Text.Trim();
         s.SmsForwardKeywordFilter = TxtForwardKeywords.Text.Trim();
         _host.SettingsService.Save(s);
-        TxtForwardStatus.Text = "转发配置已保存。";
+        TxtForwardStatus.Text = Services.LocalizationService.L("转发配置已保存。", "Forwarding settings saved.");
     }
 
     private async void BtnTestForward_Click(object sender, RoutedEventArgs e)
@@ -531,10 +781,10 @@ public partial class CpeConsoleView : UserControl
         string url = TxtWebhookUrl.Text.Trim();
         if (string.IsNullOrWhiteSpace(url))
         {
-            TxtForwardStatus.Text = "请先填写 Webhook 地址。";
+            TxtForwardStatus.Text = Services.LocalizationService.L("请先填写 Webhook 地址。", "Please enter a Webhook URL first.");
             return;
         }
-        TxtForwardStatus.Text = "正在发送测试转发...";
+        TxtForwardStatus.Text = Services.LocalizationService.L("正在发送测试转发...", "Sending test webhook notification...");
         var mod = ((App)Application.Current).Modules.Modules.OfType<CpeConsoleModule>().FirstOrDefault();
         if (mod != null)
         {

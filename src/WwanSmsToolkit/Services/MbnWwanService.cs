@@ -28,6 +28,7 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
 
     // QMI-over-MBIM 握手测试临时状态
     private IMbnDeviceService? _qmiService;
+    private readonly SemaphoreSlim _qmiTransportLock = new(1, 1);
     private TaskCompletionSource<(int Status, byte[]? Data)>? _qmiOpenTcs;
     private TaskCompletionSource<(int Status, byte[]? Data)>? _qmiCmdTcs;
 
@@ -44,12 +45,20 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
     private readonly Dictionary<string, Dictionary<int, DecodedSmsPdu>> _multipartCache = new();
     private readonly Dictionary<uint, Action<bool, int>> _pendingSendCallbacks = new();
 
+    private string _initialIccid = string.Empty;
+    private string _initialProviderName = string.Empty;
+    private volatile bool _simSwapNotified;
+
     public WwanDeviceStatus Status { get; } = new();
     public string DetailedDeviceLog { get; private set; } = string.Empty;
 
     public event Action<SmsMessageItem>? NewSmsReceived;
     public event Action? StatusUpdated;
     public event Action<byte[]>? QmiIndicationReceived;
+    public event Action? QmiTransportReset;
+    public event Action<string, string>? SimCardChanged;
+
+    public Task<bool> ConnectAsync() => Task.Run(Connect);
 
     public MbnWwanService(LogService log, DataStoreService store)
     {
@@ -70,10 +79,7 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
             if (hr != 0 || interfaces == null || interfaces.Length == 0)
             {
                 _log.Warn($"未检测到可用的 WWAN 移动宽带设备 (HRESULT=0x{hr:X8})。当前以离线/浏览模式运行。");
-                Status.IsConnected = false;
-                Status.Manufacturer = "未检测到 WWAN 设备";
-                Status.Model = "离线模式";
-                Status.ReadyState = "未连接";
+                ApplyOfflineStatusDefaults();
                 BuildDeviceLog();
                 StatusUpdated?.Invoke();
                 return false;
@@ -96,9 +102,7 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
         catch (COMException cex)
         {
             _log.Warn($"无法连接 MBN 服务 (可能本机无 WWAN 网卡或 WwanSvc 未启动): 0x{cex.HResult:X8} - {cex.Message}");
-            Status.IsConnected = false;
-            Status.Manufacturer = "WWAN 服务不可用";
-            Status.Model = "离线模式";
+            ApplyOfflineStatusDefaults(serviceUnavailable: true);
             BuildDeviceLog();
             StatusUpdated?.Invoke();
             return false;
@@ -112,12 +116,27 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
         }
     }
 
-    public void Disconnect()
+    public void Disconnect() => _ = DisconnectAndWaitAsync(0);
+
+    public async Task DisconnectAndWaitAsync(int waitMs = 1500)
     {
-        UnsubscribeEvents();
-        try { if (_dsSessionOpen && _basicConnectExtService != null) _basicConnectExtService.CloseCommandSession(out _); } catch { }
+        // 避免锁屏/休眠唤醒后在 UI 线程同步调用已失效 COM 代理的 CloseCommandSession / Unadvise 导致界面卡死
+        var oldSmsCp = _smsCp; int oldSmsCookie = _smsCookie;
+        var oldSigCp = _signalCp; int oldSigCookie = _signalCookie;
+        var oldRegCp = _regCp; int oldRegCookie = _regCookie;
+        var oldDsCp = _dsCp; int oldDsCookie = _dsCookie;
+        var oldExtSvc = _basicConnectExtService;
+        bool wasExtOpen = _dsSessionOpen;
+        var oldQmiSvc = _qmiService;
+        var oldDsMgr = _dsManager;
+
+        _smsCp = null; _smsCookie = 0;
+        _signalCp = null; _signalCookie = 0;
+        _regCp = null; _regCookie = 0;
+        _dsCp = null; _dsCookie = 0;
         _dsSessionOpen = false;
         _basicConnectExtService = null;
+        _qmiService = null;
         _dsManager = null;
         _activeRadio = null;
         _activeRegistration = null;
@@ -125,9 +144,48 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
         _activeSms = null;
         _activeInterface = null;
         _interfaceManager = null;
+        _qmiOpenTcs?.TrySetCanceled();
+        _qmiCmdTcs?.TrySetCanceled();
+
+        QmiTransportReset?.Invoke();
+
+        var cleanupTask = Task.Run(() =>
+        {
+            try { if (oldSmsCp != null && oldSmsCookie != 0) oldSmsCp.Unadvise(oldSmsCookie); } catch { }
+            try { if (oldSigCp != null && oldSigCookie != 0) oldSigCp.Unadvise(oldSigCookie); } catch { }
+            try { if (oldRegCp != null && oldRegCookie != 0) oldRegCp.Unadvise(oldRegCookie); } catch { }
+            try { if (oldDsCp != null && oldDsCookie != 0) oldDsCp.Unadvise(oldDsCookie); } catch { }
+            try { if (wasExtOpen && oldExtSvc != null) oldExtSvc.CloseCommandSession(out _); } catch { }
+            try { if (oldQmiSvc != null) oldQmiSvc.CloseCommandSession(out _); } catch { }
+            try { if (oldQmiSvc != null && Marshal.IsComObject(oldQmiSvc)) Marshal.FinalReleaseComObject(oldQmiSvc); } catch { }
+            try { if (oldExtSvc != null && Marshal.IsComObject(oldExtSvc)) Marshal.FinalReleaseComObject(oldExtSvc); } catch { }
+            try { if (oldDsMgr != null && Marshal.IsComObject(oldDsMgr)) Marshal.FinalReleaseComObject(oldDsMgr); } catch { }
+        });
+
         Status.IsConnected = false;
-        Status.ReadyState = "已停止";
+        Status.ReadyState = LocalizationService.L("已停止", "Stopped");
         StatusUpdated?.Invoke();
+
+        if (waitMs > 0)
+            await Task.WhenAny(cleanupTask, Task.Delay(waitMs));
+    }
+
+    private void ResetStaleQmiTransport()
+    {
+        var oldDsCp = _dsCp; int oldDsCookie = _dsCookie;
+        var oldQmiSvc = _qmiService;
+        _dsCp = null; _dsCookie = 0;
+        _qmiService = null;
+        _dsManager = null;
+        _qmiOpenTcs?.TrySetCanceled();
+        _qmiCmdTcs?.TrySetCanceled();
+        QmiTransportReset?.Invoke();
+
+        _ = Task.Run(() =>
+        {
+            try { if (oldDsCp != null && oldDsCookie != 0) oldDsCp.Unadvise(oldDsCookie); } catch { }
+            try { if (oldQmiSvc != null) oldQmiSvc.CloseCommandSession(out _); } catch { }
+        });
     }
 
     private void SubscribeEvents()
@@ -185,19 +243,19 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
             int hr = _dsManager.GetDeviceServicesContext(Status.InterfaceId, out var ctx);
             if (hr != 0 || ctx == null)
             {
-                _log.Info($"[5G RF] 扩展基站服务不可用 (GetDeviceServicesContext=0x{hr:X8})，已启用 4G/5G RSRP 估算模型。");
+                _log.Debug($"[5G RF] 扩展基站服务不可用 (GetDeviceServicesContext=0x{hr:X8})，已启用 4G/5G RSRP 估算模型。");
                 return;
             }
 
             hr = ctx.GetDeviceService(MbimCellParser.BasicConnectExtServiceUuid, out _basicConnectExtService);
             if (hr != 0 || _basicConnectExtService == null)
             {
-                _log.Info($"[5G RF] 驱动未向用户态开放 MBIM BasicConnectExt 服务 (0x{hr:X8})，已启用 4G/5G RSRP 估算模型。");
+                _log.Debug($"[5G RF] 驱动未向用户态开放 MBIM BasicConnectExt 服务 (0x{hr:X8})，已启用 4G/5G RSRP 估算模型。");
                 return;
             }
 
             hr = _basicConnectExtService.OpenCommandSession(out uint reqId);
-            _log.Info($"[5G RF] 请求打开 MBIMEx 扩展射频会话 (hr=0x{hr:X8}, req={reqId})");
+            _log.Debug($"[5G RF] 请求打开 MBIMEx 扩展射频会话 (hr=0x{hr:X8}, req={reqId})");
         }
         catch (Exception ex)
         {
@@ -328,12 +386,13 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
         };
     }
 
-    /// <summary>确保 QMI-over-MBIM 命令会话已打开，并发送一条原始 QMI QMUX 帧</summary>
-    public async Task<byte[]?> SendRawQmiPacketAsync(byte[] qmiPacket, int timeoutMs = 4000)
+    /// <summary>确保 QMI-over-MBIM 命令会话已打开，并发送一条原始 QMI QMUX 帧（线程安全串行化）</summary>
+    public async Task<byte[]?> SendRawQmiPacketAsync(byte[] qmiPacket, int timeoutMs = 6000)
     {
         const string qmiUuid = "{D1A30BC2-F97A-6E43-BF65-C7E24FB0F0D3}";
         if (string.IsNullOrWhiteSpace(Status.InterfaceId)) return null;
 
+        await _qmiTransportLock.WaitAsync();
         try
         {
             var mgr = _dsManager ?? (IMbnDeviceServicesManager)new MbnDeviceServicesManagerClass();
@@ -347,36 +406,92 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
 
             if (_qmiService == null)
             {
-                if (mgr.GetDeviceServicesContext(Status.InterfaceId, out var ctx) != 0 || ctx == null)
+                int ctxHr = mgr.GetDeviceServicesContext(Status.InterfaceId, out var ctx);
+                if (ctxHr != 0 || ctx == null)
+                {
+                    _log.Debug($"[QMI-TX] GetDeviceServicesContext 失败: hr=0x{ctxHr:X8}，重建通道");
+                    ResetStaleQmiTransport();
                     return null;
-                if (ctx.GetDeviceService(qmiUuid, out _qmiService) != 0 || _qmiService == null)
+                }
+                int svcHr = ctx.GetDeviceService(qmiUuid, out _qmiService);
+                if (svcHr != 0 || _qmiService == null)
+                {
+                    _log.Debug($"[QMI-TX] GetDeviceService(QMI) 失败: hr=0x{svcHr:X8}，重建通道");
+                    ResetStaleQmiTransport();
                     return null;
+                }
             }
 
-            _qmiService.get_IsCommandSessionOpen(out int isOpen);
+            int openCheckHr = _qmiService.get_IsCommandSessionOpen(out int isOpen);
+            if (openCheckHr != 0)
+            {
+                _log.Debug($"[QMI-TX] 检测到失效 QMI COM 会话 (hr=0x{openCheckHr:X8})，自动重建通道...");
+                ResetStaleQmiTransport();
+                return null;
+            }
             if (isOpen == 0)
             {
                 _qmiOpenTcs = new TaskCompletionSource<(int, byte[]?)>(TaskCreationOptions.RunContinuationsAsynchronously);
-                if (_qmiService.OpenCommandSession(out _) != 0) return null;
-                if (await Task.WhenAny(_qmiOpenTcs.Task, Task.Delay(timeoutMs)) != _qmiOpenTcs.Task) return null;
-                var (st, _) = await _qmiOpenTcs.Task;
-                if (st != 0) return null;
+                int openHr = _qmiService.OpenCommandSession(out _);
+                // 0x8007139F (ERROR_INVALID_STATE) 表示 WwanSvc 中会话已处于打开状态，直接继续发送命令
+                if (openHr != 0 && openHr != unchecked((int)0x8007139F))
+                {
+                    _log.Debug($"[QMI-TX] OpenCommandSession 同步失败: hr=0x{openHr:X8}，重建通道");
+                    ResetStaleQmiTransport();
+                    return null;
+                }
+                if (openHr == 0)
+                {
+                    if (await Task.WhenAny(_qmiOpenTcs.Task, Task.Delay(timeoutMs)) != _qmiOpenTcs.Task)
+                    {
+                        _log.Debug($"[QMI-TX] OpenCommandSession 超时 ({timeoutMs}ms)，重建通道");
+                        ResetStaleQmiTransport();
+                        return null;
+                    }
+                    var (st, _) = await _qmiOpenTcs.Task;
+                    if (st != 0 && st != unchecked((int)0x8007139F))
+                    {
+                        _log.Debug($"[QMI-TX] OpenCommandSession 回调失败: status=0x{st:X8}，重建通道");
+                        ResetStaleQmiTransport();
+                        return null;
+                    }
+                }
             }
 
             _qmiCmdTcs = new TaskCompletionSource<(int, byte[]?)>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (_qmiService.SetCommand(1, qmiPacket, out _) != 0) return null;
-            if (await Task.WhenAny(_qmiCmdTcs.Task, Task.Delay(timeoutMs)) != _qmiCmdTcs.Task) return null;
+            int setHr = _qmiService.SetCommand(1, qmiPacket, out _);
+            if (setHr != 0)
+            {
+                _log.Debug($"[QMI-TX] SetCommand 同步失败: hr=0x{setHr:X8}，自动重建 QMI 会话");
+                ResetStaleQmiTransport();
+                return null;
+            }
+            if (await Task.WhenAny(_qmiCmdTcs.Task, Task.Delay(timeoutMs)) != _qmiCmdTcs.Task)
+            {
+                _log.Debug($"[QMI-TX] 等待基带响应超时 ({timeoutMs}ms)，自动重建 QMI 会话");
+                ResetStaleQmiTransport();
+                return null;
+            }
             var (cmdSt, data) = await _qmiCmdTcs.Task;
-            return cmdSt == 0 ? data : null;
+            if (cmdSt != 0)
+            {
+                _log.Debug($"[QMI-RX] 基带返回错误 status=0x{cmdSt:X8}，自动重建 QMI 会话");
+                ResetStaleQmiTransport();
+                return null;
+            }
+            return data;
         }
-        catch
+        catch (Exception ex)
         {
+            _log.Debug($"[QMI-TX] COM 通道异常 ({ex.Message})，自动重建 QMI 会话");
+            ResetStaleQmiTransport();
             return null;
         }
         finally
         {
             _qmiOpenTcs = null;
             _qmiCmdTcs = null;
+            _qmiTransportLock.Release();
         }
     }
 
@@ -389,7 +504,9 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
             Status.NrArfcn = snap.NrArfcn;
             Status.NrRsrpDbm = snap.NrRsrpDbm;
             Status.NrRsrqDb = snap.NrRsrqDb;
-            Status.NrSinrDb = snap.NrSinrDb;
+            // 若本次 SINR 为 DRX 休眠占位值而被过滤(null)，保留上一次有效 SINR，避免底栏闪烁为 "-"
+            if (snap.NrSinrDb.HasValue)
+                Status.NrSinrDb = snap.NrSinrDb;
         }
         if (snap.HasLte)
         {
@@ -398,9 +515,18 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
             Status.LteRsrpDbm = snap.LteRsrpDbm;
             Status.LteRsrqDb = snap.LteRsrqDb;
         }
-        if (snap.ServingPci.HasValue) Status.LtePci = snap.ServingPci;
-        if (snap.ServingTac.HasValue) Status.LteTac = snap.ServingTac;
-        if (snap.ServingCellId.HasValue) Status.LteCellId = snap.ServingCellId;
+        if (snap.HasNr)
+        {
+            if (snap.ServingPci.HasValue) Status.NrPci = snap.ServingPci;
+            if (snap.ServingTac.HasValue) Status.NrTac = snap.ServingTac;
+            if (snap.ServingCellId.HasValue) Status.NrNci = snap.ServingCellId;
+        }
+        else
+        {
+            if (snap.ServingPci.HasValue) Status.LtePci = snap.ServingPci;
+            if (snap.ServingTac.HasValue) Status.LteTac = snap.ServingTac;
+            if (snap.ServingCellId.HasValue && snap.ServingCellId.Value <= uint.MaxValue) Status.LteCellId = (uint)snap.ServingCellId.Value;
+        }
 
         UpdateComputedSignalMetrics();
         BuildDeviceLog();
@@ -497,9 +623,31 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
         return sb.ToString();
     }
 
-    public void RefreshDeviceStatus()
+    public void RefreshDeviceStatus(bool forceRequeryInterface = false)
     {
+        if (forceRequeryInterface)
+        {
+            try
+            {
+                var mgr = new MbnInterfaceManagerClass();
+                var imgr = (IMbnInterfaceManager)mgr;
+                if (imgr.GetInterfaces(out object[] ifaces) == 0 && ifaces != null && ifaces.Length > 0)
+                {
+                    _activeInterface = (IMbnInterface)ifaces[0];
+                    _activeSms = _activeInterface as IMbnSms;
+                    _activeSignal = _activeInterface as IMbnSignal;
+                    _activeRegistration = _activeInterface as IMbnRegistration;
+                    _activeRadio = _activeInterface as IMbnRadio;
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Debug($"重新获取 MBN 接口时跳过: {ex.Message}");
+            }
+        }
+
         if (_activeInterface == null) return;
+        string prevIccid = Status.SimIccId;
 
         try
         {
@@ -523,6 +671,8 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
                 if (sub.get_SimIccID(out string iccid) == 0) Status.SimIccId = iccid ?? "-";
                 if (sub.get_TelephoneNumbers(out string[] nums) == 0 && nums?.Length > 0)
                     Status.PhoneNumber = string.Join(", ", nums);
+                else
+                    Status.PhoneNumber = "-";
             }
 
             if (_activeRegistration != null)
@@ -537,6 +687,36 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
                     Status.DataClass = FormatDataClass((MBN_DATA_CLASS)dc);
             }
 
+            // 记录初始 SIM 卡 ICCID 与运营商名称，用于后续检测换卡
+            if (string.IsNullOrEmpty(_initialIccid) && !string.IsNullOrEmpty(Status.SimIccId) && Status.SimIccId != "-")
+            {
+                _initialIccid = Status.SimIccId;
+                _initialProviderName = !string.IsNullOrWhiteSpace(Status.ProviderName) && Status.ProviderName != "-"
+                    ? Status.ProviderName
+                    : LocalizationService.L("原运营商", "Previous Carrier");
+            }
+            else if (string.IsNullOrEmpty(_initialProviderName) || _initialProviderName == "-" ||
+                     _initialProviderName == "原运营商" || _initialProviderName == "Previous Carrier")
+            {
+                if (!string.IsNullOrWhiteSpace(Status.ProviderName) && Status.ProviderName != "-")
+                    _initialProviderName = Status.ProviderName;
+            }
+
+            // 检测到 SIM 换卡（ICCID 变化），通知 UI 提示用户重启软件
+            if (!_simSwapNotified &&
+                !string.IsNullOrEmpty(_initialIccid) &&
+                !string.IsNullOrEmpty(Status.SimIccId) && Status.SimIccId != "-" &&
+                !string.Equals(_initialIccid, Status.SimIccId, StringComparison.OrdinalIgnoreCase))
+            {
+                string oldCarrier = string.IsNullOrWhiteSpace(_initialProviderName) ? "-" : _initialProviderName;
+                string newCarrier = !string.IsNullOrWhiteSpace(Status.ProviderName) && Status.ProviderName != "-"
+                    ? Status.ProviderName
+                    : LocalizationService.L("新运营商", "New Carrier");
+                _simSwapNotified = true;
+                _log.Info($"检测到 SIM 卡已由 {oldCarrier} 更换为 {newCarrier}，提示用户重启软件。");
+                SimCardChanged?.Invoke(oldCarrier, newCarrier);
+            }
+
             if (_activeSignal != null && _activeSignal.GetSignalStrength(out uint rssi) == 0)
             {
                 Status.RawRssi = rssi;
@@ -547,12 +727,16 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
             {
                 _activeRadio.get_SoftwareRadioState(out var sw);
                 _activeRadio.get_HardwareRadioState(out var hw);
-                Status.RadioState = $"软件: {(sw == MBN_RADIO.MBN_RADIO_ON ? "开" : "关")} / 硬件: {(hw == MBN_RADIO.MBN_RADIO_ON ? "开" : "关")}";
+                Status.RadioState = LocalizationService.L(
+                    $"软件: {(sw == MBN_RADIO.MBN_RADIO_ON ? "开" : "关")} / 硬件: {(hw == MBN_RADIO.MBN_RADIO_ON ? "开" : "关")}",
+                    $"Software: {(sw == MBN_RADIO.MBN_RADIO_ON ? "On" : "Off")} / Hardware: {(hw == MBN_RADIO.MBN_RADIO_ON ? "On" : "Off")}");
             }
 
             if (_activeSms != null && _activeSms.GetSmsStatus(out var smsSt) == 0)
             {
-                Status.SmsStoreStatus = $"Flag=0x{smsSt.flag:X}, 最新索引={smsSt.messageIndex}";
+                Status.SmsStoreStatus = LocalizationService.L(
+                    $"Flag=0x{smsSt.flag:X}, 最新索引={smsSt.messageIndex}",
+                    $"Flag=0x{smsSt.flag:X}, Latest Index={smsSt.messageIndex}");
             }
         }
         catch (Exception ex)
@@ -595,44 +779,46 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
 
     public List<StatusKeyValueItem> GetStatusRows()
     {
+        static string L(string zh, string en) => LocalizationService.L(zh, en);
+
         string rsrpDesc = Status.EffectiveRsrpDbm.HasValue
             ? $"{(Status.IsRsrpEstimated ? "≈" : "")}{Status.EffectiveRsrpDbm.Value} dBm"
             : "-";
 
         var rows = new List<StatusKeyValueItem>
         {
-            new() { Category = "硬件设备", Name = "制造商", Value = Status.Manufacturer },
-            new() { Category = "硬件设备", Name = "型号", Value = Status.Model },
-            new() { Category = "硬件设备", Name = "固件版本", Value = Status.Firmware },
-            new() { Category = "硬件设备", Name = "设备 ID (IMEI)", Value = Status.DeviceId },
-            new() { Category = "硬件设备", Name = "接口 GUID", Value = Status.InterfaceId },
-            new() { Category = "SIM / eSIM", Name = "就绪状态", Value = Status.ReadyState },
+            new() { Category = L("硬件设备", "Hardware"), Name = L("制造商", "Manufacturer"), Value = Status.Manufacturer },
+            new() { Category = L("硬件设备", "Hardware"), Name = L("型号", "Model"), Value = Status.Model },
+            new() { Category = L("硬件设备", "Hardware"), Name = L("固件版本", "Firmware"), Value = Status.Firmware },
+            new() { Category = L("硬件设备", "Hardware"), Name = L("设备 ID (IMEI)", "Device ID (IMEI)"), Value = Status.DeviceId },
+            new() { Category = L("硬件设备", "Hardware"), Name = L("接口 GUID", "Interface GUID"), Value = Status.InterfaceId },
+            new() { Category = "SIM / eSIM", Name = L("就绪状态", "Ready State"), Value = Status.ReadyState },
             new() { Category = "SIM / eSIM", Name = "IMSI", Value = Status.SubscriberId },
             new() { Category = "SIM / eSIM", Name = "ICCID", Value = Status.SimIccId },
-            new() { Category = "SIM / eSIM", Name = "本机号码", Value = Status.PhoneNumber },
-            new() { Category = "移动网络", Name = "运营商", Value = $"{Status.ProviderName} ({Status.ProviderId})" },
-            new() { Category = "移动网络", Name = "注册状态", Value = Status.RegisterState },
-            new() { Category = "移动网络", Name = "当前数据类别", Value = Status.DataClass },
-            new() { Category = "移动网络", Name = "综合信号强度", Value = $"{Status.SignalStrengthPercent}% ({rsrpDesc}, RawRSSI={Status.RawRssi})" },
-            new() { Category = "移动网络", Name = "射频开关状态", Value = Status.RadioState },
+            new() { Category = "SIM / eSIM", Name = L("本机号码", "Phone Number"), Value = Status.PhoneNumber },
+            new() { Category = L("移动网络", "Cellular"), Name = L("运营商", "Carrier"), Value = $"{Status.ProviderName} ({Status.ProviderId})" },
+            new() { Category = L("移动网络", "Cellular"), Name = L("注册状态", "Registration"), Value = Status.RegisterState },
+            new() { Category = L("移动网络", "Cellular"), Name = L("当前数据类别", "Data Class"), Value = Status.DataClass },
+            new() { Category = L("移动网络", "Cellular"), Name = L("综合信号强度", "Signal Strength"), Value = $"{Status.SignalStrengthPercent}% ({rsrpDesc}, RawRSSI={Status.RawRssi})" },
+            new() { Category = L("移动网络", "Cellular"), Name = L("射频开关状态", "Radio State"), Value = Status.RadioState },
         };
 
         if (!string.IsNullOrEmpty(Status.NrBand) || Status.NrRsrpDbm.HasValue)
         {
-            rows.Add(new() { Category = "5G NR 射频", Name = "NR 频段 (Band)", Value = $"{Status.NrBand} (NR-ARFCN={Status.NrArfcn})" });
-            rows.Add(new() { Category = "5G NR 射频", Name = "NR RSRP", Value = Status.NrRsrpDbm.HasValue ? $"{Status.NrRsrpDbm.Value} dBm" : "-" });
-            rows.Add(new() { Category = "5G NR 射频", Name = "NR RSRQ / SINR", Value = $"RSRQ: {(Status.NrRsrqDb.HasValue ? $"{Status.NrRsrqDb.Value:0.#} dB" : "-")}  |  SINR: {(Status.NrSinrDb.HasValue ? $"{Status.NrSinrDb.Value:0.#} dB" : "-")}" });
-            rows.Add(new() { Category = "5G NR 射频", Name = "NR PCI / TAC / NCI", Value = $"PCI={Status.NrPci?.ToString() ?? "-"}, TAC={Status.NrTac?.ToString() ?? "-"}, NCI={Status.NrNci?.ToString() ?? "-"}" });
+            rows.Add(new() { Category = L("5G NR 射频", "5G NR RF"), Name = L("NR 频段 (Band)", "NR Band"), Value = $"{Status.NrBand} (NR-ARFCN={Status.NrArfcn})" });
+            rows.Add(new() { Category = L("5G NR 射频", "5G NR RF"), Name = "NR RSRP", Value = Status.NrRsrpDbm.HasValue ? $"{Status.NrRsrpDbm.Value} dBm" : "-" });
+            rows.Add(new() { Category = L("5G NR 射频", "5G NR RF"), Name = "NR RSRQ / SINR", Value = $"RSRQ: {(Status.NrRsrqDb.HasValue ? $"{Status.NrRsrqDb.Value:0.#} dB" : "-")}  |  SINR: {(Status.NrSinrDb.HasValue ? $"{Status.NrSinrDb.Value:0.#} dB" : "-")}" });
+            rows.Add(new() { Category = L("5G NR 射频", "5G NR RF"), Name = "NR PCI / TAC / NCI", Value = $"PCI={Status.NrPci?.ToString() ?? "-"}, TAC={Status.NrTac?.ToString() ?? "-"}, NCI={Status.NrNci?.ToString() ?? "-"}" });
         }
 
         if (!string.IsNullOrEmpty(Status.LteBand) || Status.LteRsrpDbm.HasValue)
         {
-            rows.Add(new() { Category = "4G LTE 锚点/小区", Name = "LTE 频段 (Band)", Value = $"{Status.LteBand} (EARFCN={Status.LteEarfcn})" });
-            rows.Add(new() { Category = "4G LTE 锚点/小区", Name = "LTE RSRP / RSRQ", Value = $"RSRP: {(Status.LteRsrpDbm.HasValue ? $"{Status.LteRsrpDbm.Value} dBm" : "-")}  |  RSRQ: {(Status.LteRsrqDb.HasValue ? $"{Status.LteRsrqDb.Value} dB" : "-")}" });
-            rows.Add(new() { Category = "4G LTE 锚点/小区", Name = "LTE PCI / TAC / CellID", Value = $"PCI={Status.LtePci?.ToString() ?? "-"}, TAC={Status.LteTac?.ToString() ?? "-"}, CellID={Status.LteCellId?.ToString() ?? "-"}" });
+            rows.Add(new() { Category = L("4G LTE 锚点/小区", "4G LTE Cell"), Name = L("LTE 频段 (Band)", "LTE Band"), Value = $"{Status.LteBand} (EARFCN={Status.LteEarfcn})" });
+            rows.Add(new() { Category = L("4G LTE 锚点/小区", "4G LTE Cell"), Name = "LTE RSRP / RSRQ", Value = $"RSRP: {(Status.LteRsrpDbm.HasValue ? $"{Status.LteRsrpDbm.Value} dBm" : "-")}  |  RSRQ: {(Status.LteRsrqDb.HasValue ? $"{Status.LteRsrqDb.Value} dB" : "-")}" });
+            rows.Add(new() { Category = L("4G LTE 锚点/小区", "4G LTE Cell"), Name = "LTE PCI / TAC / CellID", Value = $"PCI={Status.LtePci?.ToString() ?? "-"}, TAC={Status.LteTac?.ToString() ?? "-"}, CellID={Status.LteCellId?.ToString() ?? "-"}" });
         }
 
-        rows.Add(new() { Category = "短信存储", Name = "SIM 短信状态", Value = Status.SmsStoreStatus });
+        rows.Add(new() { Category = L("短信存储", "SMS Store"), Name = L("SIM 短信状态", "SIM SMS Store"), Value = Status.SmsStoreStatus });
         return rows;
     }
 
@@ -834,9 +1020,67 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
 
     public int OnRegisterModeAvailable(IMbnRegistration newInterface) => 0;
 
+    /// <summary>
+    /// 轻量级只读检测 SIM 卡是否发生热插拔更换（不修改当前运行中的 COM 句柄），
+    /// 若检测到 ICCID 变化则触发 SimCardChanged 事件提示重启软件。
+    /// </summary>
+    public void CheckForSimSwap()
+    {
+        if (_simSwapNotified || string.IsNullOrEmpty(_initialIccid)) return;
+        try
+        {
+            var mgr = new MbnInterfaceManagerClass();
+            var imgr = (IMbnInterfaceManager)mgr;
+            if (imgr.GetInterfaces(out object[] ifaces) != 0 || ifaces == null || ifaces.Length == 0)
+                return;
+
+            var iface = (IMbnInterface)ifaces[0];
+            if (iface.GetSubscriberInformation(out var sub) != 0 || sub == null)
+                return;
+
+            if (sub.get_SimIccID(out string newIccid) != 0 || string.IsNullOrWhiteSpace(newIccid) || newIccid == "-")
+                return;
+
+            if (string.Equals(newIccid, _initialIccid, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            string newCarrier = string.Empty;
+            if (iface is IMbnRegistration reg)
+            {
+                // 换卡刚注网时运营商名可能延迟 1~2 秒就绪，稍作等待以便展示准确名称
+                for (int i = 0; i < 4; i++)
+                {
+                    if (reg.GetProviderName(out string pname) == 0 && !string.IsNullOrWhiteSpace(pname))
+                    {
+                        newCarrier = pname;
+                        break;
+                    }
+                    Thread.Sleep(500);
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(newCarrier))
+                newCarrier = LocalizationService.L("新运营商", "New Carrier");
+
+            string oldCarrier = string.IsNullOrWhiteSpace(_initialProviderName)
+                ? LocalizationService.L("原运营商", "Previous Carrier")
+                : _initialProviderName;
+
+            if (_simSwapNotified) return;
+            _simSwapNotified = true;
+            _log.Info($"检测到 SIM 卡已由 {oldCarrier} 更换为 {newCarrier}，提示用户重启软件。");
+            SimCardChanged?.Invoke(oldCarrier, newCarrier);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"SIM 换卡检测跳过: {ex.Message}");
+        }
+    }
+
     public int OnRegisterStateChange(IMbnRegistration newInterface)
     {
         RefreshDeviceStatus();
+        _ = Task.Run(CheckForSimSwap);
         return 0;
     }
 
@@ -863,12 +1107,12 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
         if (status == 0)
         {
             _dsSessionOpen = true;
-            _log.Info("[5G RF] MBIMEx 扩展信号会话已就绪，开始读取真实 5G NR / LTE 射频参数...");
+            _log.Debug("[5G RF] MBIMEx 扩展信号会话已就绪，开始读取真实 5G NR / LTE 射频参数...");
             RequestLive5GCellInfo();
         }
         else
         {
-            _log.Info($"[5G RF] 打开 MBIMEx 扩展射频会话受限 (status=0x{status:X8})，已自动使用 4G/5G RSRP 估算模型。");
+            _log.Debug($"[5G RF] 打开 MBIMEx 扩展射频会话受限 (status=0x{status:X8})，已自动使用 4G/5G RSRP 估算模型。");
         }
         return 0;
     }
@@ -1023,47 +1267,73 @@ public sealed class MbnWwanService : IMbnSmsEvents, IMbnSignalEvents, IMbnRegist
         }
     }
 
+    private bool _offlineServiceUnavailable;
+
+    private void ApplyOfflineStatusDefaults(bool serviceUnavailable = false)
+    {
+        _offlineServiceUnavailable = serviceUnavailable;
+        Status.IsConnected = false;
+        Status.Manufacturer = serviceUnavailable
+            ? LocalizationService.L("WWAN 服务不可用", "WWAN Service Unavailable")
+            : LocalizationService.L("未检测到 WWAN 设备", "No WWAN Modem Detected");
+        Status.Model = LocalizationService.L("离线模式", "Offline Mode");
+        Status.ReadyState = LocalizationService.L("未连接", "Disconnected");
+        Status.ProviderName = LocalizationService.L("无服务", "No Service");
+        Status.RegisterState = LocalizationService.L("未注册", "Not Registered");
+        Status.DataClass = LocalizationService.L("无", "None");
+        Status.RadioState = LocalizationService.L("未知", "Unknown");
+    }
+
+    public void RebuildLocalizedDeviceLog()
+    {
+        if (!Status.IsConnected)
+            ApplyOfflineStatusDefaults(_offlineServiceUnavailable);
+        BuildDeviceLog();
+    }
+
     private void BuildDeviceLog()
     {
+        static string L(string zh, string en) => LocalizationService.L(zh, en);
+
         DetailedDeviceLog = string.Join(Environment.NewLine,
-            $"检测时间: {DateTime.Now:yyyy-MM-dd HH:mm:ss}",
-            $"进程架构: {RuntimeInformation.ProcessArchitecture} (OS: {RuntimeInformation.OSArchitecture})",
-            $"连接状态: {(Status.IsConnected ? "已连接" : "未连接 / 离线")}",
-            $"制造商:   {Status.Manufacturer}",
-            $"型号:     {Status.Model}",
-            $"固件:     {Status.Firmware}",
+            $"{L("检测时间", "Timestamp")}: {DateTime.Now:yyyy-MM-dd HH:mm:ss}",
+            $"{L("进程架构", "Process Arch")}: {RuntimeInformation.ProcessArchitecture} (OS: {RuntimeInformation.OSArchitecture})",
+            $"{L("连接状态", "Connection")}: {(Status.IsConnected ? L("已连接", "Connected") : L("未连接 / 离线", "Disconnected / Offline"))}",
+            $"{L("制造商:  ", "Manufacturer:")} {Status.Manufacturer}",
+            $"{L("型号:    ", "Model:       ")} {Status.Model}",
+            $"{L("固件:    ", "Firmware:    ")} {Status.Firmware}",
             $"IMEI:     {Status.DeviceId}",
             $"IMSI:     {Status.SubscriberId}",
             $"ICCID:    {Status.SimIccId}",
-            $"运营商:   {Status.ProviderName} ({Status.ProviderId})",
-            $"注册状态: {Status.RegisterState}",
-            $"数据类别: {Status.DataClass}",
-            $"信号强度: {Status.SignalStrengthPercent}% (RSRP={(Status.EffectiveRsrpDbm.HasValue ? $"{(Status.IsRsrpEstimated ? "≈" : "")}{Status.EffectiveRsrpDbm.Value} dBm" : "-")}, RawRSSI={Status.RawRssi})",
+            $"{L("运营商:  ", "Carrier:     ")} {Status.ProviderName} ({Status.ProviderId})",
+            $"{L("注册状态", "Registration")}: {Status.RegisterState}",
+            $"{L("数据类别", "Data Class")}:   {Status.DataClass}",
+            $"{L("信号强度", "Signal")}:       {Status.SignalStrengthPercent}% (RSRP={(Status.EffectiveRsrpDbm.HasValue ? $"{(Status.IsRsrpEstimated ? "≈" : "")}{Status.EffectiveRsrpDbm.Value} dBm" : "-")}, RawRSSI={Status.RawRssi})",
             $"5G NR:    {(string.IsNullOrEmpty(Status.NrBand) ? "-" : $"{Status.NrBand}, ARFCN={Status.NrArfcn}, RSRP={Status.NrRsrpDbm} dBm, RSRQ={Status.NrRsrqDb} dB, SINR={Status.NrSinrDb} dB, PCI={Status.NrPci}")}",
             $"4G LTE:   {(string.IsNullOrEmpty(Status.LteBand) ? "-" : $"{Status.LteBand}, EARFCN={Status.LteEarfcn}, RSRP={Status.LteRsrpDbm} dBm, RSRQ={Status.LteRsrqDb} dB, PCI={Status.LtePci}")}",
-            $"射频状态: {Status.RadioState}",
-            $"短信存储: {Status.SmsStoreStatus}");
+            $"{L("射频状态", "Radio State")}:  {Status.RadioState}",
+            $"{L("短信存储", "SMS Store")}:    {Status.SmsStoreStatus}");
     }
 
     private static string FormatReadyState(MBN_READY_STATE s) => s switch
     {
-        MBN_READY_STATE.MBN_READY_STATE_INITIALIZED => "已就绪",
-        MBN_READY_STATE.MBN_READY_STATE_SIM_NOT_INSERTED => "未插入 SIM 卡",
-        MBN_READY_STATE.MBN_READY_STATE_BAD_SIM => "SIM 卡异常",
-        MBN_READY_STATE.MBN_READY_STATE_DEVICE_LOCKED => "设备已锁定 (需 PIN)",
-        MBN_READY_STATE.MBN_READY_STATE_NO_ESIM_PROFILE => "无激活 eSIM 配置文件",
-        MBN_READY_STATE.MBN_READY_STATE_OFF => "已关闭",
+        MBN_READY_STATE.MBN_READY_STATE_INITIALIZED => LocalizationService.L("已就绪", "Ready"),
+        MBN_READY_STATE.MBN_READY_STATE_SIM_NOT_INSERTED => LocalizationService.L("未插入 SIM 卡", "SIM Not Inserted"),
+        MBN_READY_STATE.MBN_READY_STATE_BAD_SIM => LocalizationService.L("SIM 卡异常", "Bad SIM"),
+        MBN_READY_STATE.MBN_READY_STATE_DEVICE_LOCKED => LocalizationService.L("设备已锁定 (需 PIN)", "Device Locked (PIN Required)"),
+        MBN_READY_STATE.MBN_READY_STATE_NO_ESIM_PROFILE => LocalizationService.L("无激活 eSIM 配置文件", "No Active eSIM Profile"),
+        MBN_READY_STATE.MBN_READY_STATE_OFF => LocalizationService.L("已关闭", "Off"),
         _ => s.ToString()
     };
 
     private static string FormatRegisterState(MBN_REGISTER_STATE s) => s switch
     {
-        MBN_REGISTER_STATE.MBN_REGISTER_STATE_HOME => "已注册 (本地网络)",
-        MBN_REGISTER_STATE.MBN_REGISTER_STATE_ROAMING => "已注册 (漫游)",
-        MBN_REGISTER_STATE.MBN_REGISTER_STATE_SEARCHING => "正在搜网...",
-        MBN_REGISTER_STATE.MBN_REGISTER_STATE_DENIED => "注册被拒",
-        MBN_REGISTER_STATE.MBN_REGISTER_STATE_DEREGISTERED => "未注册",
-        _ => "未知"
+        MBN_REGISTER_STATE.MBN_REGISTER_STATE_HOME => LocalizationService.L("已注册 (本地网络)", "Registered (Home)"),
+        MBN_REGISTER_STATE.MBN_REGISTER_STATE_ROAMING => LocalizationService.L("已注册 (漫游)", "Registered (Roaming)"),
+        MBN_REGISTER_STATE.MBN_REGISTER_STATE_SEARCHING => LocalizationService.L("正在搜网...", "Searching..."),
+        MBN_REGISTER_STATE.MBN_REGISTER_STATE_DENIED => LocalizationService.L("注册被拒", "Denied"),
+        MBN_REGISTER_STATE.MBN_REGISTER_STATE_DEREGISTERED => LocalizationService.L("未注册", "Deregistered"),
+        _ => LocalizationService.L("未知", "Unknown")
     };
 
     private static string FormatDataClass(MBN_DATA_CLASS dc)

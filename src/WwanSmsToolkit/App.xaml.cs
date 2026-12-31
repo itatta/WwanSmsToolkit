@@ -2,6 +2,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
+using Microsoft.Win32;
 using WwanSmsToolkit.Extensibility;
 using WwanSmsToolkit.Interop;
 using WwanSmsToolkit.Models;
@@ -31,6 +32,15 @@ public partial class App : Application, IWwanHostContext
     {
         base.OnStartup(e);
 
+        DispatcherUnhandledException += (_, exArgs) =>
+        {
+            LogService?.Error($"[全局异常拦截] {exArgs.Exception.GetType().Name}: {exArgs.Exception.Message}");
+            exArgs.Handled = true;
+        };
+
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
+
         _singleInstanceMutex = new Mutex(true, "WwanSmsToolkit_SingleInstance_Mutex", out bool createdNew);
         if (!createdNew)
         {
@@ -48,6 +58,7 @@ public partial class App : Application, IWwanHostContext
         LogService.Info($"数据目录: {DataDirectory}");
 
         SettingsService = new SettingsService(DataDirectory, LogService);
+        LocalizationService.ApplyLanguage(Settings.Language);
         VerifyRuntimeOnce();
         DataStore = new DataStoreService(DataDirectory, LogService);
         DatabaseService = new DatabaseMigrationService(DataDirectory, DataStore, LogService);
@@ -82,12 +93,121 @@ public partial class App : Application, IWwanHostContext
 
     protected override void OnExit(ExitEventArgs e)
     {
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         Modules?.ShutdownAll();
         WwanService?.Dispose();
         TrayIcon?.Dispose();
-        _singleInstanceMutex?.ReleaseMutex();
+        try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
         _singleInstanceMutex?.Dispose();
+        _singleInstanceMutex = null;
         base.OnExit(e);
+    }
+
+    /// <summary>
+    /// 安全释放所有底层句柄与单实例互斥锁，然后自动重新启动当前程序。
+    /// </summary>
+    public void RestartApplication()
+    {
+        try
+        {
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+            Modules?.ShutdownAll();
+            WwanService?.Dispose();
+            TrayIcon?.Dispose();
+            try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
+
+            string? exePath = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(exePath))
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exePath)
+                {
+                    UseShellExecute = true
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            LogService?.Warn($"自动重启程序失败: {ex.Message}");
+        }
+        finally
+        {
+            Shutdown();
+        }
+    }
+
+    private DateTime _lastWakeReconnect = DateTime.MinValue;
+
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+            _ = ReconnectAfterWakeAsync("休眠/睡眠唤醒");
+    }
+
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionUnlock)
+            _ = ReconnectAfterWakeAsync("锁屏解锁");
+    }
+
+    private async Task ReconnectAfterWakeAsync(string reason)
+    {
+        if ((DateTime.UtcNow - _lastWakeReconnect).TotalSeconds < 6) return;
+        _lastWakeReconnect = DateTime.UtcNow;
+
+        LogService?.Info($"[电源事件] 检测到{reason}，2.5 秒后在后台检测并恢复 WWAN 与 QMI 会话...");
+        await Task.Delay(2500);
+        try
+        {
+            // 先轻量刷新 MBN 状态并探测现有 QMI 会话是否依然存活：
+            // 锁屏/短休眠唤醒后多数情况下 QMI 通道并未断开，盲目 Disconnect/Connect 反而会触发 WwanSvc 0x8007139F 冲突
+            if (WwanService.Status.IsConnected)
+            {
+                await Task.Run(() => WwanService.RefreshDeviceStatus(forceRequeryInterface: true));
+
+                var cpe = Modules.Modules.OfType<CpeConsoleModule>().FirstOrDefault();
+                if (cpe != null && Settings.IsCpeConsoleUnlocked && Settings.IsModuleEnabled(cpe.Id))
+                {
+                    bool qmiAlive = await cpe.ProbeAndRefreshAfterWakeAsync();
+                    if (qmiAlive)
+                    {
+                        WwanService.SynchronizeSms(MBN_SMS_FLAG.MBN_SMS_FLAG_NEW);
+                        LogService?.Info($"[电源事件] {reason}后现有 WWAN 与 QMI 会话存活，已自动刷新射频数据与短信。");
+                        return;
+                    }
+                    LogService?.Info($"[电源事件] {reason}后检测到 QMI 会话已失效，正在安全重建连接...");
+                }
+                else
+                {
+                    WwanService.SynchronizeSms(MBN_SMS_FLAG.MBN_SMS_FLAG_NEW);
+                    LogService?.Info($"[电源事件] {reason}后已刷新 WWAN 状态与短信。");
+                    return;
+                }
+            }
+
+            // 仅当通道确实失效（深度休眠/网卡重置）时，先等待旧会话关闭释放，再完整重连
+            foreach (var cpe in Modules.Modules.OfType<CpeConsoleModule>())
+                cpe.OnSystemResumed();
+
+            await WwanService.DisconnectAndWaitAsync(1500);
+            await Task.Delay(500);
+
+            bool ok = await WwanService.ConnectAsync();
+            if (ok)
+            {
+                WwanService.SynchronizeSms(MBN_SMS_FLAG.MBN_SMS_FLAG_NEW);
+                foreach (var cpe in Modules.Modules.OfType<CpeConsoleModule>())
+                    cpe.TriggerViewRefreshAfterWake();
+                LogService?.Info($"[电源事件] {reason}后 WWAN 与 QMI 会话已重建恢复。");
+            }
+        }
+        catch (Exception ex)
+        {
+            LogService?.Warn($"[电源事件] 唤醒重连异常: {ex.Message}");
+        }
     }
 
     private void VerifyRuntimeOnce()

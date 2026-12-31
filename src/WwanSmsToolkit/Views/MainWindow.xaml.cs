@@ -1,9 +1,11 @@
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using WwanSmsToolkit.Extensibility;
@@ -23,11 +25,16 @@ public partial class MainWindow : Window
     private SmsFolder _currentFolder = SmsFolder.Inbox;
     private string? _lastExtractedCode;
     private bool _forceExit;
+    private bool _simSwapDialogShown;
+    private AppThemePreference? _appliedTheme;
+    private WindowBackdropPreference? _appliedBackdrop;
+    private string _appliedModulesSignature = string.Empty;
 
     public MainWindow(App app)
     {
         _app = app;
         InitializeComponent();
+        Title = $"WWAN SMS Toolkit ({RuntimeInformation.ProcessArchitecture})";
 
         ApplyVisualSettings();
         InitializeTray();
@@ -37,7 +44,17 @@ public partial class MainWindow : Window
         _app.DataStore.DataChanged += () => Dispatcher.Invoke(RefreshMessagesAndCounts);
         _app.WwanService.StatusUpdated += () => Dispatcher.Invoke(RefreshDeviceUi);
         _app.WwanService.NewSmsReceived += OnNewSmsReceived;
+        _app.WwanService.SimCardChanged += (oldCarrier, newCarrier) =>
+            Dispatcher.BeginInvoke(() => ShowSimSwapRestartDialog(oldCarrier, newCarrier));
         _app.SettingsService.SettingsChanged += _ => Dispatcher.Invoke(ApplyVisualSettings);
+        LocalizationService.LanguageChanged += () => Dispatcher.Invoke(() =>
+        {
+            _app.WwanService.RefreshDeviceStatus();
+            _app.WwanService.RebuildLocalizedDeviceLog();
+            RefreshDeviceUi();
+            RefreshMessagesAndCounts();
+            MountExtensionModules();
+        });
 
         _pollingTimer.Tick += (_, _) =>
         {
@@ -52,6 +69,7 @@ public partial class MainWindow : Window
             if (IsVisible && WindowState != WindowState.Minimized && _app.WwanService.Status.IsConnected)
             {
                 _app.WwanService.RefreshDeviceStatus();
+                _ = Task.Run(() => _app.WwanService.CheckForSimSwap());
                 var cpe = _app.Modules.Modules.OfType<CpeConsoleModule>().FirstOrDefault();
                 if (cpe != null && _app.Settings.IsCpeConsoleUnlocked && _app.Settings.IsModuleEnabled(cpe.Id))
                     await cpe.RefreshBottomBarFromQmiAsync();
@@ -98,6 +116,16 @@ public partial class MainWindow : Window
 
     private void MountExtensionModules()
     {
+        string sig = string.Join("|", _app.Modules.Modules
+            .Where(m => _app.Settings.IsModuleEnabled(m.Id))
+            .Select(m => $"{m.Id}:{m.DisplayName}"));
+
+        if (sig == _appliedModulesSignature)
+            return;
+        _appliedModulesSignature = sig;
+
+        string? prevSelectedTag = (SectionNavList.SelectedItem as ListBoxItem)?.Tag?.ToString();
+
         // 移除旧的动态模块导航项（保留前 4 个固定项：状态/设备/通讯录/日志）
         for (int i = SectionNavList.Items.Count - 1; i >= 0; i--)
         {
@@ -129,23 +157,42 @@ public partial class MainWindow : Window
             });
             panel.Children.Add(new TextBlock { Text = module.DisplayName, VerticalAlignment = VerticalAlignment.Center });
 
-            SectionNavList.Items.Add(new ListBoxItem
+            var item = new ListBoxItem
             {
                 Tag = $"Module:{module.Id}",
                 Padding = new Thickness(8, 6, 8, 6),
                 Content = panel,
                 ToolTip = module.Description
-            });
+            };
+            SectionNavList.Items.Add(item);
+            if (prevSelectedTag == $"Module:{module.Id}")
+                SectionNavList.SelectedItem = item;
+        }
+    }
+
+    public void PreviewBackgroundAdjustment(double opacity, double blurRadius)
+    {
+        if (CustomBgImage.Visibility == Visibility.Visible)
+        {
+            CustomBgImage.Opacity = Math.Clamp(opacity, 0.05, 1.0);
+            CustomBgBlur.Radius = Math.Clamp(blurRadius, 0, 30);
         }
     }
 
     private void ApplyVisualSettings()
     {
         var s = _app.Settings;
-        WindowBackdropHelper.ApplyGlobal(s.Theme, s.Backdrop);
+        if (_appliedTheme != s.Theme || _appliedBackdrop != s.Backdrop)
+        {
+            _appliedTheme = s.Theme;
+            _appliedBackdrop = s.Backdrop;
+            WindowBackdropHelper.ApplyGlobal(s.Theme, s.Backdrop);
+        }
+        ApplyCustomBranding(s);
         Topmost = s.AlwaysOnTop;
         MenuAlwaysOnTop.IsChecked = s.AlwaysOnTop;
         MountExtensionModules();
+        RefreshMessagesAndCounts();
 
         SmsDataGrid.RowHeight = s.LargeRows ? 36 : 30;
         FontSize = s.LargeText ? 14 : 13;
@@ -155,6 +202,60 @@ public partial class MainWindow : Window
         {
             _pollingTimer.Interval = TimeSpan.FromSeconds(Math.Clamp(s.ReceivePollingIntervalSeconds, 10, 3600));
             _pollingTimer.Start();
+        }
+    }
+
+    private void ApplyCustomBranding(AppSettings s)
+    {
+        // 1. 自定义背景图 + 透明度 + 模糊度
+        if (!string.IsNullOrWhiteSpace(s.CustomBackgroundPath) && File.Exists(s.CustomBackgroundPath))
+        {
+            try
+            {
+                var bg = new BitmapImage();
+                bg.BeginInit();
+                bg.CacheOption = BitmapCacheOption.OnLoad;
+                bg.UriSource = new Uri(s.CustomBackgroundPath, UriKind.Absolute);
+                bg.EndInit();
+                bg.Freeze();
+                CustomBgImage.Source = bg;
+                CustomBgImage.Opacity = Math.Clamp(s.BackgroundOpacity, 0.05, 1.0);
+                CustomBgBlur.Radius = Math.Clamp(s.BackgroundBlurRadius, 0, 30);
+                CustomBgImage.Visibility = Visibility.Visible;
+            }
+            catch
+            {
+                CustomBgImage.Visibility = Visibility.Collapsed;
+            }
+        }
+        else
+        {
+            CustomBgImage.Source = null;
+            CustomBgImage.Visibility = Visibility.Collapsed;
+        }
+
+        // 2. 自定义窗口图标 + 系统托盘图标
+        if (!string.IsNullOrWhiteSpace(s.CustomIconPath) && File.Exists(s.CustomIconPath))
+        {
+            try
+            {
+                var ico = new BitmapImage();
+                ico.BeginInit();
+                ico.CacheOption = BitmapCacheOption.OnLoad;
+                ico.UriSource = new Uri(s.CustomIconPath, UriKind.Absolute);
+                ico.EndInit();
+                ico.Freeze();
+                foreach (Window w in Application.Current.Windows)
+                    w.Icon = ico;
+                _app.TrayIcon.UpdateIconFromFile(s.CustomIconPath);
+            }
+            catch { }
+        }
+        else
+        {
+            foreach (Window w in Application.Current.Windows)
+                w.ClearValue(Window.IconProperty);
+            _app.TrayIcon.UpdateIconFromFile(null);
         }
     }
 
@@ -182,9 +283,11 @@ public partial class MainWindow : Window
         StatusDot.Fill = st.IsConnected
             ? new SolidColorBrush(Color.FromRgb(0x10, 0x7C, 0x10))
             : new SolidColorBrush(Color.FromRgb(0xD1, 0x34, 0x38));
-        StatusConnectionText.Text = st.IsConnected ? "已连接" : "离线模式";
-        StatusDeviceText.Text = $"设备: {st.Model}";
-        StatusOperatorText.Text = $"运营商: {st.ProviderName}";
+        StatusConnectionText.Text = st.IsConnected
+            ? LocalizationService.L("已连接", "Connected")
+            : LocalizationService.L("离线模式", "Offline");
+        StatusDeviceText.Text = $"{LocalizationService.L("设备", "Device")}: {st.Model}";
+        StatusOperatorText.Text = $"{LocalizationService.L("运营商", "Carrier")}: {st.ProviderName}";
         StatusDataClassText.Text = st.DataClass;
         StatusRfDetailsText.Text = st.StatusBarRfDetails;
         StatusRfDetailsText.Visibility = string.IsNullOrEmpty(st.StatusBarRfDetails) ? Visibility.Collapsed : Visibility.Visible;
@@ -224,15 +327,17 @@ public partial class MainWindow : Window
         SmsDataGrid.ItemsSource = filtered;
         CurrentFolderTitle.Text = _currentFolder switch
         {
-            SmsFolder.Inbox => "收件箱",
-            SmsFolder.Sent => "已发送",
-            SmsFolder.Outbox => "发件箱",
-            SmsFolder.Drafts => "草稿箱",
-            SmsFolder.Templates => "模板",
-            SmsFolder.Reports => "报告",
-            _ => "短信"
+            SmsFolder.Inbox => LocalizationService.T("Nav_Inbox", "收件箱"),
+            SmsFolder.Sent => LocalizationService.T("Nav_Sent", "已发送"),
+            SmsFolder.Outbox => LocalizationService.T("Nav_Outbox", "发件箱"),
+            SmsFolder.Drafts => LocalizationService.T("Nav_Drafts", "草稿箱"),
+            SmsFolder.Templates => LocalizationService.T("Nav_Templates", "模板"),
+            SmsFolder.Reports => LocalizationService.T("Nav_Reports", "报告"),
+            _ => "SMS"
         };
-        CurrentFolderSummary.Text = $"{filtered.Count} 条短信";
+        CurrentFolderSummary.Text = LocalizationService.IsEnglish
+            ? $"{filtered.Count} messages"
+            : $"{filtered.Count} 条短信";
     }
 
     private void RefreshContacts()
@@ -313,7 +418,7 @@ public partial class MainWindow : Window
     {
         if (SmsDataGrid.SelectedItem is not SmsMessageItem msg)
         {
-            DetailSenderText.Text = "未选择短信";
+            DetailSenderText.Text = LocalizationService.T("Detail_NoneSelected", "未选择短信");
             DetailPhoneText.Text = "";
             DetailMetaText.Text = "";
             DetailBodyBox.Text = "";
@@ -330,13 +435,15 @@ public partial class MainWindow : Window
 
         DetailSenderText.Text = string.IsNullOrWhiteSpace(msg.ContactName) ? msg.PhoneNumber : msg.ContactName;
         DetailPhoneText.Text = string.IsNullOrWhiteSpace(msg.ContactName) ? "" : msg.PhoneNumber;
-        DetailMetaText.Text = $"{msg.DisplayTime}  |  编码: {msg.Encoding}  |  分段: {msg.TotalParts}  |  状态: {msg.Status}";
+        DetailMetaText.Text = LocalizationService.IsEnglish
+            ? $"{msg.DisplayTime}  |  Encoding: {msg.Encoding}  |  Parts: {msg.TotalParts}  |  Status: {msg.Status}"
+            : $"{msg.DisplayTime}  |  编码: {msg.Encoding}  |  分段: {msg.TotalParts}  |  状态: {msg.Status}";
         DetailBodyBox.Text = msg.Body;
 
         _lastExtractedCode = NotificationService.TryExtractVerificationCode(msg.Body);
         if (!string.IsNullOrEmpty(_lastExtractedCode))
         {
-            BtnCopyCode.Content = $"复制验证码 ({_lastExtractedCode})";
+            BtnCopyCode.Content = LocalizationService.L($"复制验证码 ({_lastExtractedCode})", $"Copy OTP ({_lastExtractedCode})");
             BtnCopyCode.Visibility = Visibility.Visible;
         }
         else
@@ -377,26 +484,78 @@ public partial class MainWindow : Window
             OpenComposeWindow("", msg.Body);
     }
 
+    private List<SmsMessageItem> GetSelectedOrActiveSmsItems()
+    {
+        var visible = SmsDataGrid.ItemsSource as IEnumerable<SmsMessageItem>;
+        var checkedItems = visible?.Where(m => m.IsSelected).ToList() ?? new List<SmsMessageItem>();
+        if (checkedItems.Count > 0) return checkedItems;
+        if (SmsDataGrid.SelectedItem is SmsMessageItem single) return new List<SmsMessageItem> { single };
+        return new List<SmsMessageItem>();
+    }
+
+    private void ChkSelectAllSms_Click(object sender, RoutedEventArgs e)
+    {
+        if (SmsDataGrid.ItemsSource is not IEnumerable<SmsMessageItem> items) return;
+        var list = items.ToList();
+        if (list.Count == 0) return;
+
+        bool targetState = sender is CheckBox cb ? cb.IsChecked == true : list.Any(m => !m.IsSelected);
+        foreach (var item in list)
+            item.IsSelected = targetState;
+    }
+
+    private void BtnMarkRead_Click(object sender, RoutedEventArgs e)
+    {
+        var targets = GetSelectedOrActiveSmsItems();
+        if (targets.Count == 0) return;
+
+        foreach (var msg in targets)
+        {
+            msg.IsUnread = false;
+            msg.Status = "已读";
+            msg.IsSelected = false;
+        }
+        _app.DataStore.SaveMessages();
+        RefreshMessagesAndCounts();
+    }
+
     private void BtnMarkUnread_Click(object sender, RoutedEventArgs e)
     {
-        if (SmsDataGrid.SelectedItem is SmsMessageItem msg)
+        var targets = GetSelectedOrActiveSmsItems();
+        if (targets.Count == 0) return;
+
+        foreach (var msg in targets)
         {
             msg.IsUnread = true;
             msg.Status = "未读";
-            _app.DataStore.SaveMessages();
+            msg.IsSelected = false;
         }
+        _app.DataStore.SaveMessages();
+        RefreshMessagesAndCounts();
     }
 
     private void BtnDeleteSms_Click(object sender, RoutedEventArgs e)
     {
-        if (SmsDataGrid.SelectedItem is not SmsMessageItem msg) return;
-        if (MessageBox.Show("确定要删除选中的短信吗？", "删除确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+        var targets = GetSelectedOrActiveSmsItems();
+        if (targets.Count == 0) return;
+
+        string prompt = targets.Count == 1
+            ? LocalizationService.L("确定要删除选中的短信吗？", "Delete the selected SMS message?")
+            : LocalizationService.L($"确定要删除选定的 {targets.Count} 条短信吗？", $"Delete the {targets.Count} selected SMS messages?");
+
+        if (MessageBox.Show(prompt,
+            LocalizationService.L("删除确认", "Confirm Delete"),
+            MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
-        if (msg.SimIndex.HasValue && _app.WwanService.Status.IsConnected)
-            _app.WwanService.DeleteSmsFromSim(msg.SimIndex.Value);
-
-        _app.DataStore.DeleteSms(msg);
+        foreach (var msg in targets)
+        {
+            if (msg.SimIndex.HasValue && _app.WwanService.Status.IsConnected)
+                _app.WwanService.DeleteSmsFromSim(msg.SimIndex.Value);
+            msg.IsSelected = false;
+            _app.DataStore.DeleteSms(msg);
+        }
+        RefreshMessagesAndCounts();
     }
 
     private void BtnCopyCode_Click(object sender, RoutedEventArgs e)
@@ -409,11 +568,26 @@ public partial class MainWindow : Window
     }
 
     private void BtnSyncSms_Click(object sender, RoutedEventArgs e) => _app.WwanService.SynchronizeSms();
-    private void BtnConnect_Click(object sender, RoutedEventArgs e) { _app.WwanService.Connect(); RefreshDeviceUi(); }
-    private void BtnDisconnect_Click(object sender, RoutedEventArgs e) { _app.WwanService.Disconnect(); RefreshDeviceUi(); }
-    private void BtnRefreshStatus_Click(object sender, RoutedEventArgs e)
+    private async void BtnConnect_Click(object sender, RoutedEventArgs e)
     {
-        _app.WwanService.RefreshDeviceStatus();
+        foreach (var cpe in _app.Modules.Modules.OfType<CpeConsoleModule>())
+            cpe.OnSystemResumed();
+        bool ok = await _app.WwanService.ConnectAsync();
+        RefreshDeviceUi();
+        if (ok && _app.Settings.IsCpeConsoleUnlocked && _app.Settings.IsModuleEnabled(CpeConsoleModule.ModuleId))
+        {
+            var cpe = _app.Modules.Modules.OfType<CpeConsoleModule>().FirstOrDefault();
+            if (cpe != null) _ = cpe.RefreshBottomBarFromQmiAsync();
+        }
+    }
+    private async void BtnDisconnect_Click(object sender, RoutedEventArgs e)
+    {
+        await Task.Run(() => _app.WwanService.Disconnect());
+        RefreshDeviceUi();
+    }
+    private async void BtnRefreshStatus_Click(object sender, RoutedEventArgs e)
+    {
+        await Task.Run(() => _app.WwanService.RefreshDeviceStatus(forceRequeryInterface: true));
         _app.WwanService.RequestLive5GCellInfo();
         RefreshDeviceUi();
     }
@@ -546,6 +720,7 @@ public partial class MainWindow : Window
     }
 
     private void BtnCopyDeviceInfo_Click(object sender, RoutedEventArgs e) => Clipboard.SetText(DeviceLogBox.Text);
+    private void BtnCopyLog_Click(object sender, RoutedEventArgs e) => Clipboard.SetText(AppLogBox.Text);
     private void BtnClearLog_Click(object sender, RoutedEventArgs e) { _app.LogService.Clear(); AppLogBox.Clear(); }
 
     private void DebugLogCheckBox_Changed(object sender, RoutedEventArgs e)
@@ -557,20 +732,8 @@ public partial class MainWindow : Window
 
     private void MenuAbout_Click(object sender, RoutedEventArgs e)
     {
-        string arch = RuntimeInformation.ProcessArchitecture switch
-        {
-            Architecture.Arm64 => "ARM64",
-            Architecture.X64 => "X64",
-            Architecture.X86 => "X86",
-            _ => RuntimeInformation.ProcessArchitecture.ToString().ToUpperInvariant()
-        };
-
-        MessageBox.Show(
-            $"WWAN SMS Toolkit\n" +
-            $"Designed by Jinkela with Gemini Neon\n" +
-            $"运行架构：{arch}\n" +
-            $"Enjoy it！",
-            "关于 WWAN SMS Toolkit", MessageBoxButton.OK, MessageBoxImage.Information);
+        var win = new AboutWindow(_app) { Owner = this };
+        win.ShowDialog();
     }
 
     // ================= 托盘与退出控制 =================
@@ -608,8 +771,11 @@ public partial class MainWindow : Window
 
         if (!_forceExit && _app.Settings.ConfirmBeforeExit)
         {
-            if (MessageBox.Show("确定要退出 WWAN SMS Toolkit 吗？退出后将无法在后台接收短信通知。",
-                "退出确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            if (MessageBox.Show(
+                LocalizationService.L("确定要退出 WWAN SMS Toolkit 吗？退出后将无法在后台接收短信通知。",
+                    "Exit WWAN SMS Toolkit? Background SMS notifications will stop."),
+                LocalizationService.L("退出确认", "Confirm Exit"),
+                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             {
                 e.Cancel = true;
                 return;
@@ -626,5 +792,83 @@ public partial class MainWindow : Window
         _forceExit = true;
         Close();
         Application.Current.Shutdown();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetSystemMenu(IntPtr hWnd, bool bRevert);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnableMenuItem(IntPtr hMenu, uint uIDEnableItem, uint uEnable);
+
+    private const uint SC_CLOSE = 0xF060;
+    private const uint MF_BYCOMMAND = 0x00000000;
+    private const uint MF_GRAYED = 0x00000001;
+
+    private void ShowSimSwapRestartDialog(string oldCarrier, string newCarrier)
+    {
+        if (_simSwapDialogShown) return;
+        _simSwapDialogShown = true;
+
+        bool allowClose = false;
+        string title = LocalizationService.L("检测到 SIM 卡更换", "SIM Card Change Detected");
+        string message = LocalizationService.L(
+            $"检测到您的 SIM 卡已由 {oldCarrier} 更换为 {newCarrier}，为确保各项功能正常使用，请重启软件。",
+            $"Your SIM card has changed from {oldCarrier} to {newCarrier}. Please restart the application to ensure all features work properly.");
+        string btnText = LocalizationService.L("确定", "OK");
+
+        var dialog = new Window
+        {
+            Title = title,
+            Width = 440,
+            SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+            ShowInTaskbar = !IsVisible,
+            Topmost = true
+        };
+        if (IsVisible) dialog.Owner = this;
+
+        dialog.SourceInitialized += (_, _) =>
+        {
+            var hwnd = new System.Windows.Interop.WindowInteropHelper(dialog).Handle;
+            var hMenu = GetSystemMenu(hwnd, false);
+            if (hMenu != IntPtr.Zero)
+                EnableMenuItem(hMenu, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+        };
+        dialog.Closing += (_, e) =>
+        {
+            if (!allowClose) e.Cancel = true;
+        };
+
+        var root = new StackPanel { Margin = new Thickness(24, 20, 24, 20) };
+        root.Children.Add(new TextBlock
+        {
+            Text = message,
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 14,
+            LineHeight = 22
+        });
+
+        var btnOk = new Button
+        {
+            Content = btnText,
+            IsDefault = true,
+            MinWidth = 104,
+            Height = 32,
+            Margin = new Thickness(0, 20, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+        btnOk.Click += (_, _) =>
+        {
+            allowClose = true;
+            dialog.Close();
+        };
+        root.Children.Add(btnOk);
+        dialog.Content = root;
+
+        dialog.ShowDialog();
+
+        _forceExit = true;
+        _app.RestartApplication();
     }
 }
